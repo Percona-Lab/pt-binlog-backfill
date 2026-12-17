@@ -55,7 +55,7 @@ kept in `python/` until the Go version has been used in the field.
 |---|---|
 | `download` | Copy binlogs from a server (`mysqlbinlog --read-from-remote-server --raw`), for example from RDS |
 | `locate` | Find the file and position of a GTID, or of the first transaction at or after a UTC time |
-| `prepare` | **The simple way.** Reads the binlogs once and writes everything: per-table delete files, one insert/update file in original order, row counts, a summary |
+| `prepare` | **The simple way.** Reads the binlogs once and writes everything: delete and insert/update files per table, row counts, a summary |
 | `extract` | Binlogs to one replayable SQL file for a range; `--skip-gtids` by default, so the target gives new GTIDs |
 | `counts` | Inserted, updated and deleted **rows** per table, in binlogs or in any SQL file |
 | `filter` | Keep change types (`--mode delete/insert/update/insupd/insdel/all`) and tables (`--include`, `--exclude`), in one file in original order, or one file per table (`--split`) |
@@ -94,7 +94,7 @@ pt-binlog-backfill prepare binlogs/mysql-bin.* \
 ```
 backfill_job/
   deletes/<db.table>.sql   the DELETEs, one file per table
-  insupd.sql               the INSERTs and UPDATEs, in original order (parents before children)
+  insupd/<db.table>.sql    the INSERTs and UPDATEs, one file per table
   expected_rows.txt        rows per table (INSERT / UPDATE / DELETE) and which ones are replayed
   skipped_statements.sql   DDL and statement-based statements: never replayed
   summary.txt              the range, what was kept per table, the next commands
@@ -105,11 +105,11 @@ Only what is asked is written:
 | Option | Gives |
 |---|---|
 | `--deletes FILE`, `--deletes 'db.t1,db.*'`, `--deletes all` | The deletes of those tables (`all`: every table but mysql, sys, ...) |
-| `--insupd ...` | The inserts and updates of those tables, together |
-| `--insupd-separate ...` | Large tables whose inserts and updates get one file each (`insupd_separate/`) |
+| `--insupd ...` | The inserts and updates of those tables |
 | neither | Only `expected_rows.txt` and `summary.txt`: a first look to agree on the tables |
 | `--deletes-layout single` | All deletes in `deletes.sql` (default: one file per table) |
-| `--insupd-layout per-table` | One insert/update file per table (default: one file, which keeps the order) |
+| `--insupd-layout single` | All inserts and updates in `insupd.sql`, in the original order: use it when tables have foreign keys between them, or are changed together in transactions (default: one file per table) |
+| `--insupd-layout single --insupd-separate ...` | One file in order, but these large tables get one file each (`insupd_separate/`) |
 | `--keep-all` | Also `all.sql`, every change of the range, to filter again later without the binlogs |
 | `--no-counts` | No row counts (counting reads the binlogs a second time) |
 
@@ -119,7 +119,7 @@ Without `--deletes`, no delete is ever written. Then check for conflicts, apply,
 pt-binlog-backfill conflicts backfill_job/all.sql --target h=target.example.com                 # read-only
 pt-binlog-backfill apply backfill_job/deletes --target h=target.example.com                     # dry run
 pt-binlog-backfill apply backfill_job/deletes --execute --log-dir logs_deletes --target h=target.example.com
-pt-binlog-backfill apply backfill_job/insupd.sql --execute --log-dir logs_insupd --target h=target.example.com
+pt-binlog-backfill apply backfill_job/insupd --execute --log-dir logs_insupd --target h=target.example.com
 pt-binlog-backfill apply logs_deletes/*/*.failed.sql --execute --idempotent --log-dir logs_rerun --target h=target.example.com
 pt-binlog-backfill verify binlogs/mysql-bin.* --start-file mysql-bin.000120 --start-position 4 --target h=target.example.com
 ```
@@ -201,7 +201,7 @@ the first error with `--stop-on-error`), the report says `NOT FINISHED`, the lin
 and how many blocks did not run, and `apply` exits with code 3.
 
 ```
-pt-binlog-backfill apply job/insupd.sql --execute --resume --target h=TARGET
+pt-binlog-backfill apply job/insupd --execute --resume --target h=TARGET
 ```
 
 - `--resume` skips the files that are done and runs the rest of a partly applied file, from
@@ -271,7 +271,7 @@ e2.p                                                          575       572     
 
 - `CHANGED` is the one to look at first: the application changed that row on the target, and
   replaying the source's change overwrites (or deletes) it.
-- Checked in apply order (`conflicts backfill_job/deletes backfill_job/insupd.sql`), rows that
+- Checked in apply order (`conflicts backfill_job/deletes backfill_job/insupd`), rows that
   were inserted and then deleted on the source show as `MISSING`: those deletes fail until the
   inserts have run (see below). Checked on `all.sql` (the original order), they don't.
 - With `binlog_row_image=MINIMAL`, the before image holds only the key, so `CHANGED` cannot be
@@ -313,7 +313,7 @@ COMMIT/*!*/;
 ## Throttling
 
 ```
-pt-binlog-backfill apply backfill_job/insupd.sql --execute \
+pt-binlog-backfill apply backfill_job/insupd --execute \
     --sleep 0.01 --sleep-every 10 \
     --max-lag 5 --replica replica1:3306 --replica h=replica2,u=monitor \
     --max-threads-running 40 --target h=TARGET
@@ -329,8 +329,10 @@ pt-binlog-backfill apply backfill_job/insupd.sql --execute \
 
 ## Order, and `--idempotent`
 
-- `--split` files lose the order across tables. A child table can then run before its parent
-  (error 1452). Use one combined file for tables that depend on each other.
+- Per-table files (the default of `prepare` for deletes and for inserts/updates, and `filter
+  --split`) lose the order across tables. A child table can then run before its parent (error
+  1452), and a transaction that changed several tables is split. For tables that depend on each
+  other, use `prepare --insupd-layout single`: one `insupd.sql` in the original order.
 - Running the DELETEs before the INSERTs breaks the order within a table too: a row created and
   deleted on the source after the start point cannot be deleted yet (1032), and the insert then
   brings it back. Re-run the failed delete files after the inserts. The simplest way to keep

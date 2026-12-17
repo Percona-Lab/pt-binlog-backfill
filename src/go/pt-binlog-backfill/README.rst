@@ -95,7 +95,7 @@ The simple way:
    pt-binlog-backfill conflicts job/all.sql --target $T
    pt-binlog-backfill apply job/deletes --target $T                 # dry run
    pt-binlog-backfill apply job/deletes --execute --log-dir logs_deletes --target $T
-   pt-binlog-backfill apply job/insupd.sql --execute --log-dir logs_insupd --target $T
+   pt-binlog-backfill apply job/insupd --execute --log-dir logs_insupd --target $T
    pt-binlog-backfill apply logs_deletes/*/*.failed.sql --execute --idempotent \
        --log-dir logs_rerun --target $T
    pt-binlog-backfill verify binlogs/mysql-bin.* \
@@ -107,7 +107,7 @@ The simple way:
 
    job/
      deletes/<db.table>.sql   the DELETEs, one file per table
-     insupd.sql               the INSERTs and UPDATEs, in original order
+     insupd/<db.table>.sql    the INSERTs and UPDATEs, one file per table
      expected_rows.txt        rows per table, and which ones are replayed
      skipped_statements.sql   DDL and statement-based statements: never replayed
      all.sql                  every change of the range (--keep-all)
@@ -212,7 +212,10 @@ Common errors:
 Running the ``DELETE``\ s before the ``INSERT``\ s breaks the order: a row
 created and deleted on the source after the start point cannot be deleted yet
 (1032). Re-run the failed delete files after the inserts. ``--split`` files and
-``--insupd-layout per-table`` lose the order across tables (foreign keys).
+per-table files (the default for both) lose the order across tables: a child
+row can be inserted before its parent (1452), and a transaction that changed
+several tables is split. For such tables use ``--insupd-layout single``: one
+``insupd.sql`` in the original order.
 
 Interrupted runs
 ================
@@ -251,7 +254,7 @@ Tables: ``--include`` and ``--exclude`` (repeatable; file or comma list of
 ``db.table`` and ``db.*``, matched without regard to case).
 
 ``prepare``: ``-o DIR``, ``--deletes``, ``--insupd``, ``--insupd-separate``,
-``--deletes-layout per-table|single``, ``--insupd-layout single|per-table``,
+``--deletes-layout per-table|single``, ``--insupd-layout per-table|single``,
 ``--keep-all``, ``--no-counts``, ``--keep-gtids``, ``--target-binlog on|off``,
 ``--overwrite``.
 

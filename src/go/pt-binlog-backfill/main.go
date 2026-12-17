@@ -231,11 +231,12 @@ counts per table (a first look to agree on the tables).
   -o, --output DIR          Directory to write (must be empty, or --overwrite)
   --deletes TABLES          Tables whose DELETEs to replay: file or comma list of db.table or
                             db.*, or 'all' (repeatable)
-  --insupd TABLES           Tables whose INSERTs and UPDATEs to replay, together, in their
-                            original order (parents before children), or 'all'
+  --insupd TABLES           Tables whose INSERTs and UPDATEs to replay, or 'all'
   --insupd-separate TABLES  Large tables whose INSERTs and UPDATEs get one file each
   --deletes-layout L        per-table (default: deletes/<db.table>.sql) or single (deletes.sql)
-  --insupd-layout L         single (default: insupd.sql) or per-table (insupd/)
+  --insupd-layout L         per-table (default: insupd/<db.table>.sql) or single (insupd.sql:
+                            every table in one file, in the original order, which keeps
+                            parents before children and transactions across tables whole)
   --keep-all                Also write all.sql, every change of the range
   --no-counts               Do not count rows (that reads the binlogs a second time)
   --keep-gtids              Keep the source GTIDs (default: the target gives new GTIDs)
@@ -250,7 +251,7 @@ counts per table (a first look to agree on the tables).
 			fs.Var(&o.insupd, "insupd", "")
 			fs.Var(&o.separate, "insupd-separate", "")
 			fs.StringVar(&o.deletesLayout, "deletes-layout", "per-table", "")
-			fs.StringVar(&o.insupdLayout, "insupd-layout", "single", "")
+			fs.StringVar(&o.insupdLayout, "insupd-layout", "per-table", "")
 			fs.BoolVar(&o.keepAll, "keep-all", false, "")
 			fs.BoolVar(&o.noCounts, "no-counts", false, "")
 			fs.BoolVar(&o.keepGTIDs, "keep-gtids", false, "")
@@ -811,7 +812,7 @@ func runPrepare(ctx context.Context, c *cli, args []string) (int, error) {
 		return exitError, fmt.Errorf("invalid --deletes-layout %q (per-table, single)", o.deletesLayout)
 	}
 	if o.insupdLayout != "per-table" && o.insupdLayout != "single" {
-		return exitError, fmt.Errorf("invalid --insupd-layout %q (single, per-table)", o.insupdLayout)
+		return exitError, fmt.Errorf("invalid --insupd-layout %q (per-table, single)", o.insupdLayout)
 	}
 	return backfill.Prepare(ctx, c.env(), backfill.PrepareOptions{Range: c.rangeOf(args), Output: o.output,
 		Deletes: o.deletes, Insupd: o.insupd, Separate: o.separate, DeletesLayout: o.deletesLayout,
