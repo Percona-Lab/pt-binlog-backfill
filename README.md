@@ -8,8 +8,20 @@ new primary (the source) after a point in time must be copied to another server 
 table by table, with a report of what failed and why.
 
 The range is given with **binlog coordinates** (file and position), with **GTIDs**, or with
-**UTC times**. One Python 3 file, no extra packages; it needs the `mysql` and `mysqlbinlog`
-clients (8.0 or newer is best).
+**UTC times**. It is written in Go, laid out as a [Percona Toolkit](https://github.com/percona/percona-toolkit)
+tool (`src/go/pt-binlog-backfill`), and is one static binary. It talks to MySQL with the Go
+driver; it needs only `mysqlbinlog` (8.0 or newer is best) to read binlogs.
+
+## Building
+
+```
+go build -o bin/pt-binlog-backfill ./src/go/pt-binlog-backfill
+GOOS=linux GOARCH=amd64 go build -o bin/pt-binlog-backfill.linux-amd64 ./src/go/pt-binlog-backfill
+go test ./src/go/pt-binlog-backfill/...
+```
+
+The first Python version (0.3.0, the same commands and reports, using the `mysql` client) is
+kept in `python/` until the Go version has been used in the field.
 
 ## Safety
 
@@ -47,24 +59,32 @@ clients (8.0 or newer is best).
 | `extract` | Binlogs to one replayable SQL file for a range; `--skip-gtids` by default, so the target gives new GTIDs |
 | `counts` | Inserted, updated and deleted **rows** per table, in binlogs or in any SQL file |
 | `filter` | Keep change types (`--mode delete/insert/update/insupd/insdel/all`) and tables (`--include`, `--exclude`), in one file in original order, or one file per table (`--split`) |
-| `apply` | Run SQL files on the target, one `mysql --force` session per file; map every error back to its table; write `<db.table>.failed.sql` files that run on their own |
+| `apply` | Run SQL files on the target, one session per file; report every error with its table; write `<db.table>.failed.sql` files that run on their own |
 | `conflicts` | Before applying: rows on the target that differ from what the changes expect (changed on the target, missing, already there) (read-only) |
 | `to-sql` | Write the row changes as plain `INSERT`, `UPDATE` and `DELETE` statements, easy to read and edit |
 | `verify` | Check that the target holds the final state of every row the binlogs changed: missing rows, rows that should be gone, different values (read-only) |
 | `decode` | Show the rows of any SQL file (extract, filter or failed file) as readable statements |
 
-Connection options go after `--` and are passed to `mysql`/`mysqlbinlog`; without them
-`~/.my.cnf` is used:
+Servers are given as Percona Toolkit DSNs: `--target` for apply, verify, conflicts and
+to-sql, `--source` for download, `--replica` for throttling. DSN keys: `h` host, `P` port,
+`u` user, `p` password, `S` socket, `F` defaults file, `A` charset. The usual options
+(`-h -P -u -p -S -F -A`, `--ask-pass`, `--ssl-mode`, `--connect-timeout`) give the defaults
+for every DSN, and `~/.my.cnf` is read when it exists:
 
 ```
-pt-binlog-backfill.py apply deletes/ --execute -- -h target.example.com
+pt-binlog-backfill apply deletes/ --execute --target h=target.example.com,u=backfill --ask-pass
+pt-binlog-backfill apply deletes/ --execute --target F=/root/target.cnf
 ```
+
+Options can also come from `/etc/percona-toolkit/percona-toolkit.conf`,
+`/etc/percona-toolkit/pt-binlog-backfill.conf`, `~/.percona-toolkit.conf`,
+`~/.pt-binlog-backfill.conf`, or `--config FILE` (first on the command line).
 
 ## The simple way: `prepare`
 
 ```
 # the range: by position as here, or by GTID with --include-gtids 'uuid:1001-2000'
-pt-binlog-backfill.py prepare binlogs/mysql-bin.* \
+pt-binlog-backfill prepare binlogs/mysql-bin.* \
     --start-file mysql-bin.000120 --start-position 4 \
     --deletes delete_tables.txt \
     --insupd  insupd_tables.txt \
@@ -96,47 +116,47 @@ Only what is asked is written:
 Without `--deletes`, no delete is ever written. Then check for conflicts, apply, and verify:
 
 ```
-pt-binlog-backfill.py conflicts backfill_job/all.sql -- -h target.example.com                 # read-only
-pt-binlog-backfill.py apply backfill_job/deletes -- -h target.example.com                     # dry run
-pt-binlog-backfill.py apply backfill_job/deletes --execute --log-dir logs_deletes -- -h target.example.com
-pt-binlog-backfill.py apply backfill_job/insupd.sql --execute --log-dir logs_insupd -- -h target.example.com
-pt-binlog-backfill.py apply logs_deletes/*/*.failed.sql --execute --idempotent --log-dir logs_rerun -- -h target.example.com
-pt-binlog-backfill.py verify binlogs/mysql-bin.* --start-file mysql-bin.000120 --start-position 4 -- -h target.example.com
+pt-binlog-backfill conflicts backfill_job/all.sql --target h=target.example.com                 # read-only
+pt-binlog-backfill apply backfill_job/deletes --target h=target.example.com                     # dry run
+pt-binlog-backfill apply backfill_job/deletes --execute --log-dir logs_deletes --target h=target.example.com
+pt-binlog-backfill apply backfill_job/insupd.sql --execute --log-dir logs_insupd --target h=target.example.com
+pt-binlog-backfill apply logs_deletes/*/*.failed.sql --execute --idempotent --log-dir logs_rerun --target h=target.example.com
+pt-binlog-backfill verify binlogs/mysql-bin.* --start-file mysql-bin.000120 --start-position 4 --target h=target.example.com
 ```
 
 ## Step by step (the same, with separate commands)
 
 ```
 # 1. Copy the source's binlogs (read-only on the source)
-pt-binlog-backfill.py download --from-file mysql-bin.000120 --dir binlogs -- -h source.example.com
+pt-binlog-backfill download --from-file mysql-bin.000120 --dir binlogs --source h=source.example.com,u=repl --ask-pass
 
 # 2. Find where the changes start: a GTID, or a time (UTC)
-pt-binlog-backfill.py locate binlogs/mysql-bin.* --datetime '2026-01-01 00:00:00'
-pt-binlog-backfill.py locate binlogs/mysql-bin.* --gtid 3e11fa47-71ca-11e1-9e33-c80aa9429562:1001
+pt-binlog-backfill locate binlogs/mysql-bin.* --datetime '2026-01-01 00:00:00'
+pt-binlog-backfill locate binlogs/mysql-bin.* --gtid 3e11fa47-71ca-11e1-9e33-c80aa9429562:1001
 
 # 3. One replayable file for the range: by position, or by GTID
-pt-binlog-backfill.py extract binlogs/mysql-bin.* --start-file mysql-bin.000120 --start-position 4 -o all.sql
-pt-binlog-backfill.py extract binlogs/mysql-bin.* --include-gtids '3e11fa47-71ca-11e1-9e33-c80aa9429562:1001-2000' -o all.sql
+pt-binlog-backfill extract binlogs/mysql-bin.* --start-file mysql-bin.000120 --start-position 4 -o all.sql
+pt-binlog-backfill extract binlogs/mysql-bin.* --include-gtids '3e11fa47-71ca-11e1-9e33-c80aa9429562:1001-2000' -o all.sql
 
 # 4. Expected rows per table, to compare later
-pt-binlog-backfill.py counts all.sql -o expected_rows.txt
+pt-binlog-backfill counts all.sql -o expected_rows.txt
 
 # 5. DELETEs of the agreed tables, one file per table
-pt-binlog-backfill.py filter all.sql --mode delete --include delete_tables.txt --split -o deletes
+pt-binlog-backfill filter all.sql --mode delete --include delete_tables.txt --split -o deletes
 
 # 6. Dry run, then apply; read the summary and the failed files
-pt-binlog-backfill.py apply deletes -- -h target.example.com
-pt-binlog-backfill.py apply deletes --execute --log-dir logs_deletes -- -h target.example.com
+pt-binlog-backfill apply deletes --target h=target.example.com
+pt-binlog-backfill apply deletes --execute --log-dir logs_deletes --target h=target.example.com
 
 # 7. INSERTs and UPDATEs together, in original order, in ONE file (keeps parents before children)
-pt-binlog-backfill.py filter all.sql --mode insupd --include insupd_tables.txt -o insupd.sql
-pt-binlog-backfill.py apply insupd.sql --execute --log-dir logs_insupd -- -h target.example.com
+pt-binlog-backfill filter all.sql --mode insupd --include insupd_tables.txt -o insupd.sql
+pt-binlog-backfill apply insupd.sql --execute --log-dir logs_insupd --target h=target.example.com
 
 # 8. Re-run the failed deletes now that the inserts are in (see "Order" below)
-pt-binlog-backfill.py apply logs_deletes/*/*.failed.sql --execute --idempotent --log-dir logs_rerun -- -h target.example.com
+pt-binlog-backfill apply logs_deletes/*/*.failed.sql --execute --idempotent --log-dir logs_rerun --target h=target.example.com
 
 # Read what a file holds
-pt-binlog-backfill.py decode logs_deletes/db1.t1/db1.t1.failed.sql
+pt-binlog-backfill decode logs_deletes/db1.t1/db1.t1.failed.sql
 ```
 
 A table list file has one `db.table` per line; `db.*` patterns, backticks, blank lines and
@@ -148,7 +168,7 @@ A table list file has one `db.table` per line; `db.*` patterns, backticks, blank
 == db1.t1.sql: 5 row blocks
    target: target-1:3306  version 8.0.28  server_id 202  server_uuid ...
    user: backfill@%  read_only=0 super_read_only=0 log_bin=1
-   START 2026-12-16 08:31:25 UTC  END 2026-12-16 08:31:25 UTC  (0s)  mysql exit code 0
+   START 2026-12-16 08:31:25 UTC  END 2026-12-16 08:31:25 UTC  (0s)
    TABLE                       BLOCKS   FAILED  NOT RUN       OK  ERRORS
    db1.t1                           5        2        0        3  1032 x2
    failed blocks of db1.t1: logs/db1.t1/db1.t1.failed.sql (2)
@@ -156,10 +176,12 @@ A table list file has one `db.table` per line; `db.*` patterns, backticks, blank
 
 - A *block* is one row-based statement: it can change many rows. If one row fails, the whole
   statement is rolled back, and none of its rows change.
-- `mysql --force` exits with 0 even when statements fail: the tool reads every `ERROR ... at
-  line N` line, finds the block and table it belongs to, and writes the failed blocks (each in
-  its own transaction, with the error as a comment) to a file that can be run again after the
-  cause is fixed.
+- The file runs statement by statement over one session, and goes on after an error (unless
+  `--stop-on-error`). Each error is tied to its block and table, and the failed blocks are
+  written (each in its own transaction, with the error as a comment) to a file that can be run
+  again after the cause is fixed.
+- An error outside a row change (a `SET` the server refuses, for example) is listed under
+  `ERRORS OUTSIDE ROW CHANGES`: check those first.
 - `summary.txt` in the log directory keeps every run.
 
 Common errors:
@@ -173,32 +195,31 @@ Common errors:
 
 ## Interrupted runs: `--resume`
 
-`apply --execute` sends a small marker (`SELECT 'pt-binlog-backfill-done <line>'`) after every
-`COMMIT`, so the mysql output says exactly which transactions committed. It records that in
+`apply --execute` records the line of the last committed transaction of every file in
 `apply_state.json` in the log directory. When a run stops early (Ctrl-C, a lost connection, or
 the first error with `--stop-on-error`), the report says `NOT FINISHED`, the line it got to,
 and how many blocks did not run, and `apply` exits with code 3.
 
 ```
-pt-binlog-backfill.py apply job/insupd.sql --execute --resume -- -h TARGET
+pt-binlog-backfill apply job/insupd.sql --execute --resume --target h=TARGET
 ```
 
 - `--resume` skips the files that are done and runs the rest of a partly applied file, from
-  the transaction after the last committed one. It writes that rest as a new file, with the
-  header, format description and session settings it needs, under `<log dir>/<file>/resume-N/`.
-- The transaction that was running when the run stopped was rolled back, so it runs again.
-  Nothing runs twice.
+  the transaction after the last committed one, after the header, format description and
+  session settings it needs. Its logs and failed files go to `<log dir>/<file>/resume-N/`.
+- Ctrl-C stops after the current statement and rolls back the open transaction, so it runs
+  again on resume. Nothing runs twice. A second Ctrl-C cancels the running statement.
 - `--restart` applies the files again from the start. The old logs are kept as `<dir>.old-<time>`.
 - Without either, running files that the state file lists stops with nothing done.
-- The tool turns off mysql's automatic reconnect: a new session would lose the format
-  description and the session settings, so a lost connection now stops the file cleanly.
+- The tool never reconnects in the middle of a file: a new session would lose the format
+  description and the session settings, so a lost connection stops the file cleanly.
 - `--resume` refuses a file that changed (size or time) since it was partly applied.
 
 ## Checking the result: `verify`
 
 ```
-pt-binlog-backfill.py verify binlogs/mysql-bin.* --start-file mysql-bin.000120 --start-position 4 \
-    -o verify.txt -- -h TARGET
+pt-binlog-backfill verify binlogs/mysql-bin.* --start-file mysql-bin.000120 --start-position 4 \
+    -o verify.txt --target h=TARGET
 ```
 
 It reads the row changes of the range (the same range options as `prepare`; or one SQL file
@@ -231,7 +252,7 @@ TOTAL                                                        4000      3996     
 ## Before applying: `conflicts`
 
 ```
-pt-binlog-backfill.py conflicts backfill_job/all.sql -o conflicts.txt -- -h TARGET
+pt-binlog-backfill conflicts backfill_job/all.sql -o conflicts.txt --target h=TARGET
 ```
 
 For the first change of every row, it checks that the target is in the state that change
@@ -260,7 +281,7 @@ e2.p                                                          575       572     
 ## Plain SQL: `to-sql`
 
 ```
-pt-binlog-backfill.py to-sql backfill_job/all.sql -o plain.sql -- -h TARGET
+pt-binlog-backfill to-sql backfill_job/all.sql -o plain.sql --target h=TARGET
 ```
 
 ```
@@ -275,7 +296,7 @@ DELETE FROM `e2`.`p` WHERE `id` = 18 LIMIT 1
 COMMIT/*!*/;
 ```
 
-- The column names come from the server after `--` (read-only). The original transactions are
+- The column names come from the `--target` server (read-only). The original transactions are
   kept. An UPDATE sets only the columns that changed.
 - Text is written as quoted strings when it needs no escapes, otherwise in hex (`_utf8mb4 X'..'`)
   so that every byte stays exact; ENUM and SET as their member names; TIMESTAMP in UTC (the file
@@ -292,15 +313,16 @@ COMMIT/*!*/;
 ## Throttling
 
 ```
-pt-binlog-backfill.py apply backfill_job/insupd.sql --execute \
+pt-binlog-backfill apply backfill_job/insupd.sql --execute \
     --sleep 0.01 --sleep-every 10 \
-    --max-lag 5 --replica replica1:3306 --replica replica2 \
-    --max-threads-running 40 -- -h TARGET
+    --max-lag 5 --replica replica1:3306 --replica h=replica2,u=monitor \
+    --max-threads-running 40 --target h=TARGET
 ```
 
 - `--sleep S --sleep-every N`: sleep S seconds after every N transactions.
-- `--max-lag S --replica HOST[:PORT]`: pause while a replica is more than S seconds behind, or its
-  replication is not running. The replicas are read with the target's user and options.
+- `--max-lag S --replica DSN`: pause while a replica is more than S seconds behind, or its
+  replication is not running. A replica is a DSN or `host[:port]`; what it does not give comes
+  from the target's DSN (user, password, defaults file).
 - `--max-threads-running N`: pause while the target has more than N `Threads_running`.
 - The checks run between transactions, every `--check-interval` seconds (default 1). A pause is
   reported when it starts and every 30 seconds, and how long it took when it ends.
@@ -333,17 +355,24 @@ out, writes it to `mixed_blocks.sql`, and says so in its summary: review those b
 ## Tests
 
 ```
-python3 -m unittest discover -s tests
+go test ./src/go/pt-binlog-backfill/...          # Go version
+cd python && python3 -m unittest discover -s tests   # Python version
 ```
 
-`tests/data/mysql-bin.000002` is a real binlog from a test server, and `tests/data/sample.sql`
-its `mysqlbinlog --skip-gtids` output. The tool
-was also tested end to end on two local MySQL 9.7 servers: extract by position and by
-GTID, locate by GTID and by time, prepare (same files as extract + filter), counts, filter
-(combined, split, mixed, DDL, statement-format DML), apply with error mapping, failed-file
-re-runs, `--idempotent`, the source-server safety stop, foreign keys, `--resume` after Ctrl-C
-and after a killed connection (the target then matched the source), `verify` on every
-column type with and without differences, the schema check (an added column, a changed type),
-`conflicts` on a clean and on a changed target, `to-sql` replayed through `apply` with every
-throttle on (a stopped replica paused the run until it ran again), after which the source, the
-target and its replica had the same data.
+`src/go/pt-binlog-backfill/backfill/testdata/mysql-bin.000002` is a real binlog from a test
+server, and `sample.sql` its `mysqlbinlog --skip-gtids` output. The Go version writes the same
+replay files as the Python version, byte for byte. Both were tested end to end on local MySQL
+9.7 servers (a source, a target, and a replica of the target):
+- extract by position and by GTID, locate by GTID and by time, and download with a password
+- prepare (the same files as extract + filter), counts, and filter (combined, split, mixed,
+  DDL, statement-format DML)
+- apply with failures per table (1032, 1062, 1452) and failed-file re-runs, `--idempotent`,
+  and foreign keys
+- the safety stops: the source server, a read-only target, and the schema check (an added
+  column, a changed type)
+- `--resume` after Ctrl-C and after a killed connection
+- `verify` on every column type, with and without differences, and `conflicts` on a clean and
+  on a changed target
+- `to-sql` replayed through `apply` with the throttle on
+
+After each replay, the source, the target and its replica had the same table checksums.
