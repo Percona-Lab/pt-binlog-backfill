@@ -256,6 +256,100 @@ class TestApplyHelpers(unittest.TestCase):
         self.assertFalse(bbf.gtid_in("def:5", "abc:1-10"))
 
 
+class TestResume(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.file = os.path.join(self.tmp, "deletes.sql")
+        run_filter(self.file, mode="delete", include=["app.*"])
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def test_markers_follow_every_commit(self):
+        lines = Path(self.file).read_bytes().splitlines()
+        commits = [n for n, line in enumerate(lines, 1) if line == b"COMMIT/*!*/;"]
+
+        class Sink:
+            def __init__(self):
+                self.stdin = io.BytesIO()
+                self.stdin.close = lambda: None
+
+        sink = Sink()
+        markers = bbf.feed(sink, self.file, "x", offset=100)
+        fed = sink.stdin.getvalue().splitlines()
+        self.assertEqual(len(markers), len(commits))
+        self.assertEqual(list(markers), list(bbf.commit_input_lines(self.file)))
+        for k, (marker, commit) in enumerate(zip(markers, commits)):  # noqa: B905
+            self.assertEqual(fed[marker - 1], f"SELECT '{bbf.DONE_MARK} {commit + 100}' AS progress/*!*/;".encode())
+            self.assertEqual(marker, commit + k + 1)  # the input line numbers shift by one per marker
+
+    def test_resume_file_keeps_header_and_session_state(self):
+        lines = Path(self.file).read_text(encoding="latin-1").splitlines()
+        commits = [n for n, line in enumerate(lines, 1) if line == "COMMIT/*!*/;"]
+        cut = commits[1]
+        out = os.path.join(self.tmp, "rest.sql")
+        prefix = bbf.write_resume_file(self.file, cut, out)
+        rest = Path(out).read_text(encoding="latin-1").splitlines()
+        self.assertEqual(rest[prefix:], lines[cut:])
+        self.assertTrue(rest[0].startswith(lines[0][:10]))
+        head = "\n".join(rest[:prefix])
+        self.assertIn("DELIMITER /*!*/;", head)
+        self.assertIn("GTID_NEXT='AUTOMATIC'", head)
+        self.assertEqual(len(bbf.FileIndex(out)), len(bbf.FileIndex(self.file)) - 2)
+        self.assertEqual(bbf.FileIndex(out).server_ids, {101})
+
+    def test_resume_and_restart_options(self):
+        args = bbf.build_parser().parse_args(["apply", self.file, "--resume"])
+        self.assertTrue(args.resume)
+        self.assertFalse(args.restart)
+
+    def test_state_file(self):
+        state = {"/x.sql": {"status": "partial", "done_line": 7}}
+        bbf.save_state(self.tmp, state)
+        self.assertEqual(bbf.load_state(self.tmp), state)
+        self.assertEqual(bbf.load_state(os.path.join(self.tmp, "none")), {})
+
+
+class TestVerifyHelpers(unittest.TestCase):
+    def test_parse_value(self):
+        f = bbf.parse_value
+        self.assertIsNone(f("NULL /* INT meta=0 nullable=1 is_null=1 */"))
+        self.assertEqual(f("-1 (255) /* TINYINT */"), ("n", "-1", "255"))
+        self.assertEqual(f("1.1                  /* FLOAT */"), ("n", "1.1", None))
+        self.assertEqual(f("b'00000101' /* SET */"), ("b", "00000101"))
+        text = "'quote\\' back\\\\ nl\\nTab\\tx: \\\\x41 \\x00\xe9' /* VARSTRING(200) */"
+        self.assertEqual(f(text), ("s", b"quote' back\\ nl\nTab\tx: \\x41 \x00\xe9"))
+        self.assertEqual(f("'a /* b */ c' /* VARSTRING */"), ("s", b"a /* b */ c"))
+
+    def test_row_events(self):
+        out = [
+            "### INSERT INTO `app`.`t`\n", "### SET\n", "###   @1=1 /* INT */\n", "###   @2='a' /* VARSTRING */\n",
+            "### UPDATE `app`.`t`\n", "### WHERE\n", "###   @1=1 /* INT */\n", "### SET\n", "###   @2='b' /* x */\n",
+            "# at 500\n",
+            "### DELETE FROM `app`.`t`\n", "### WHERE\n", "###   @1=1 /* INT */\n",
+        ]
+        events = list(bbf.decoded_row_events(out))
+        self.assertEqual([e[0] for e in events], ["I", "U", "D"])
+        self.assertEqual(events[0][3], {1: ("n", "1", None), 2: ("s", b"a")})
+        self.assertEqual(events[1][2], {1: ("n", "1", None)})
+        self.assertEqual(events[1][3], {2: ("s", b"b")})
+        self.assertEqual(events[2][1], "app.t")
+
+    def test_conditions(self):
+        col = lambda t, unsigned=False, cs="utf8mb4", octets=0: ("c", t, unsigned, cs, octets)  # noqa: E731
+        self.assertEqual(bbf.match_condition(col("int", True), ("n", "-1", "4294967295")), "`c` <=> 4294967295")
+        self.assertEqual(bbf.match_condition(col("int"), ("n", "-1", "4294967295")), "`c` <=> -1")
+        self.assertEqual(bbf.match_condition(col("date"), ("s", b"2026:01:02")), "`c` <=> '2026-01-02'")
+        self.assertEqual(bbf.match_condition(col("timestamp"), ("n", "17.5", None)), "`c` <=> FROM_UNIXTIME(17.5)")
+        self.assertEqual(bbf.match_condition(col("varchar"), ("s", b"a'")), "CAST(`c` AS BINARY) <=> X'6127'")
+        self.assertEqual(bbf.match_condition(col("int"), None), "`c` IS NULL")
+        self.assertEqual(bbf.key_condition(col("varchar"), ("s", b"ab")), "`c` = _utf8mb4 X'6162'")
+        binary = col("binary", cs="binary", octets=3)
+        self.assertEqual(bbf.key_condition(binary, ("s", b"A")), "`c` = _binary X'410000'")
+        with self.assertRaises(ValueError):
+            bbf.match_condition(col("int"), ("n", "1);DROP", None))
+
+
 @unittest.skipUnless(shutil.which("mysqlbinlog"), "mysqlbinlog is not installed")
 class TestWithMysqlbinlog(unittest.TestCase):
     def test_rebuild_and_counts(self):
@@ -294,7 +388,7 @@ class TestPrepare(unittest.TestCase):
         out = os.path.join(self.tmp, "survey")
         code, report = self.prepare("-o", out)
         self.assertEqual(code, 0)
-        self.assertEqual(sorted(os.listdir(out)), ["expected_rows.txt", "summary.txt"])
+        self.assertEqual(sorted(os.listdir(out)), ["expected_rows.txt", "skipped_statements.sql", "summary.txt"])
         self.assertIn("deletes: not requested (no --deletes): none written", report)
         rows = Path(out, "expected_rows.txt").read_text()
         self.assertRegex(rows, r"app\.a\s+1\s+1\s+6\s+-")
@@ -345,6 +439,40 @@ class TestPrepare(unittest.TestCase):
         Path(self.tmp, "x").write_text("x")
         with self.assertRaises(SystemExit):
             self.prepare("--deletes", "all", "-o", self.tmp)
+
+
+class TestStatementDml(unittest.TestCase):
+    def test_statement_dml(self):
+        f = bbf.statement_dml
+        self.assertEqual(f("INSERT INTO t1 VALUES (1)", "app"), ("INSERT", "app.t1"))
+        self.assertEqual(f("insert ignore into `db``x`.`t` set a=1", None), ("INSERT", "db`x.t"))
+        self.assertEqual(f("/* app=web */ UPDATE LOW_PRIORITY other.t2 SET a=1", "app"), ("UPDATE", "other.t2"))
+        self.assertEqual(f("DELETE QUICK FROM `t3` WHERE 1", "app"), ("DELETE", "app.t3"))
+        self.assertEqual(f("REPLACE t4 VALUES (1)", "x"), ("REPLACE", "x.t4"))
+        self.assertEqual(f("LOAD DATA INFILE '/tmp/f' INTO TABLE t5", "x"), ("LOAD DATA", "x.t5"))
+        self.assertIsNone(f("CREATE TABLE t (a int)", "x"))
+        self.assertIsNone(f("ALTER TABLE t ADD COLUMN insert_at int", "x"))
+
+    def test_statement_dml_is_an_error_in_the_report(self):
+        text = (HERE / "data" / "sample.sql").read_text(encoding="latin-1")
+        marker = "# at "
+        cut = text.index(marker, text.index("BINLOG '") )
+        extra = (
+            "# at 1\nuse `app`/*!*/;\nBEGIN\n/*!*/;\n# at 2\nDELETE FROM t1 WHERE id > 5\n/*!*/;\n"
+            "# at 3\nCOMMIT/*!*/;\n"
+        )
+        tmp = tempfile.mkdtemp()
+        try:
+            src = os.path.join(tmp, "in.sql")
+            Path(src).write_text(text[:cut] + extra + text[cut:], encoding="latin-1")
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = bbf.main(["filter", src, "-o", os.path.join(tmp, "o.sql"), "--mode", "delete"])
+            self.assertEqual(code, 1)
+            self.assertIn("ERROR: 1 INSERT/UPDATE/DELETE statements were logged in STATEMENT format", out.getvalue())
+            self.assertRegex(out.getvalue(), r"DELETE\s+app\.t1\s+1")
+        finally:
+            shutil.rmtree(tmp)
 
 
 class TestTableChoice(unittest.TestCase):

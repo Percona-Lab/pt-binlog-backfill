@@ -16,7 +16,10 @@ Subcommands:
   counts    count the inserted, updated and deleted rows per table, in binlogs or a SQL file
   filter    keep the row changes of chosen types and tables, in one file or one file per table
   apply     run SQL files on the target, one mysql session each; map every error to its table
-            and write a re-runnable file of the failed changes (dry run unless --execute)
+            and write a re-runnable file of the failed changes (dry run unless --execute);
+            --resume continues an interrupted run after its last committed transaction
+  verify    check that the target holds the final state of every row the binlogs changed:
+            missing rows, rows that should be gone, different values (read-only)
   decode    show the rows of a SQL file in readable form (mysqlbinlog -vv)
 
 Only "apply --execute" changes data, and only on the server given to it. Every other
@@ -31,6 +34,7 @@ import bisect
 import fnmatch
 import glob
 import io
+import json
 import os
 import re
 import shutil
@@ -42,7 +46,7 @@ from array import array
 from collections import Counter, OrderedDict, defaultdict
 from datetime import datetime, timezone
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 TOOL = "pt-binlog-backfill"
 
 # Binlog event types
@@ -512,6 +516,44 @@ class Job:
         return lines
 
 
+DML_RE = re.compile(
+    r"^\s*(?:/\*(?!!).*?\*/\s*)*(INSERT|REPLACE|UPDATE|DELETE|LOAD\s+DATA|LOAD\s+XML)\b", re.IGNORECASE | re.DOTALL
+)
+NAME = r"(?:`(?:[^`]|``)+`|[A-Za-z0-9_$]+)"
+DML_TABLE_RE = {
+    "INSERT": re.compile(
+        rf"^\s*INSERT\s+(?:(?:LOW_PRIORITY|DELAYED|HIGH_PRIORITY|IGNORE)\s+)*(?:INTO\s+)?({NAME}(?:\.{NAME})?)", re.I
+    ),
+    "REPLACE": re.compile(rf"^\s*REPLACE\s+(?:(?:LOW_PRIORITY|DELAYED)\s+)*(?:INTO\s+)?({NAME}(?:\.{NAME})?)", re.I),
+    "UPDATE": re.compile(rf"^\s*UPDATE\s+(?:(?:LOW_PRIORITY|IGNORE)\s+)*({NAME}(?:\.{NAME})?)", re.I),
+    "DELETE": re.compile(rf"^\s*DELETE\s+(?:(?:LOW_PRIORITY|QUICK|IGNORE)\s+)*FROM\s+({NAME}(?:\.{NAME})?)", re.I),
+    "LOAD": re.compile(rf"INTO\s+TABLE\s+({NAME}(?:\.{NAME})?)", re.I),
+}
+USE_RE = re.compile(rf"^use\s+({NAME})", re.IGNORECASE)
+
+
+def unquote_name(name):
+    return name[1:-1].replace("``", "`") if name.startswith("`") else name
+
+
+def statement_dml(text, current_db):
+    """For an INSERT/UPDATE/DELETE/REPLACE/LOAD DATA logged as a statement: (verb, db.table); otherwise None"""
+    match = DML_RE.match(text)
+    if not match:
+        return None
+    verb = match.group(1).split()[0].upper()
+    body = re.sub(r"^\s*(?:/\*(?!!).*?\*/\s*)*", "", text, flags=re.DOTALL)
+    found = DML_TABLE_RE[verb].search(body)
+    table = "?"
+    if found:
+        parts = re.findall(NAME, found.group(1))
+        parts = [unquote_name(p) for p in parts]
+        if len(parts) == 1:
+            parts = [current_db or "?"] + parts
+        table = ".".join(parts[:2])
+    return ("LOAD DATA" if verb == "LOAD" else verb), table
+
+
 def run_engine(lines, jobs, skipped_path):
     """Read mysqlbinlog output once and feed every job. Give the overall statistics"""
     stats = Counter()
@@ -522,6 +564,7 @@ def run_engine(lines, jobs, skipped_path):
     gtid_auto = None
     skipped = None
     inside = False
+    current_db = None
 
     def emit(unit):
         if any(s.kind == "block" for s in unit):
@@ -543,6 +586,9 @@ def run_engine(lines, jobs, skipped_path):
                 stats["row blocks"] += 1
         elif kind == "persistent":
             state[statement.key] = statement
+            if statement.key == "use":
+                match = USE_RE.match(statement.lines[0].strip())
+                current_db = unquote_name(match.group(1)) if match else current_db
         elif kind == "begin":
             inside = True
             unit.append(statement)
@@ -554,6 +600,10 @@ def run_engine(lines, jobs, skipped_path):
             unit.append(statement)
         else:  # DDL or statement-based DML: never replayed
             stats["statements skipped"] += 1
+            dml = statement_dml("\n".join(statement.lines), current_db)
+            if dml:
+                stats["statement dml"] += 1
+                stats[("dml",) + dml] += 1
             if inside:
                 stats["statements skipped inside a transaction"] += 1
             if skipped is None:
@@ -576,7 +626,9 @@ def engine_warnings(stats, skipped_path):
     lines = [f"  DDL or statement-based statements skipped: {stats['statements skipped']}"]
     if stats["statements skipped"]:
         lines[0] += f" (in {skipped_path}, never replayed)"
-    if stats["statements skipped inside a transaction"]:
+    if stats["statement dml"]:
+        lines += statement_dml_error(stats, skipped_path)
+    elif stats["statements skipped inside a transaction"]:
         lines.append(
             f"  WARNING: {stats['statements skipped inside a transaction']} non-row statements were inside "
             "transactions (binlog_format is not ROW for them). They are not replayed."
@@ -584,6 +636,33 @@ def engine_warnings(stats, skipped_path):
     if stats["incomplete transaction at the end"]:
         lines.append("  WARNING: the input ends inside a transaction; its row blocks were written with a COMMIT.")
     return lines
+
+
+def statement_dml_error(stats, skipped_path):
+    """The loud part: data changes that the replay files do not have"""
+    per = sorted(((k[1], k[2], n) for k, n in stats.items() if isinstance(k, tuple) and k[0] == "dml"),
+                 key=lambda r: (-r[2], r[1], r[0]))
+    lines = [
+        f"  ERROR: {stats['statement dml']} INSERT/UPDATE/DELETE statements were logged in STATEMENT format "
+        "(binlog_format STATEMENT or MIXED).",
+        "         Their row changes are NOT in the replay files: the target will miss them unless you replay",
+        f"         or fix them by hand. They are in {skipped_path}. Per table:",
+        f"           {'STATEMENT':10} {'TABLE':55} {'COUNT':>8}",
+    ]
+    for verb, table, count in per[:50]:
+        lines.append(f"           {verb:10} {table:55} {count:8}")
+    if len(per) > 50:
+        lines.append(f"           ... and {len(per) - 50} more (verb, table) pairs")
+    return lines
+
+
+def dml_exit_code(stats):
+    """1 when statement-format data changes were left out, so scripts notice"""
+    if stats["statement dml"]:
+        stderr(f"ERROR: {stats['statement dml']} statement-format data changes are not in the replay files "
+               "(see the summary)")
+        return 1
+    return 0
 
 
 # ---------------------------------------------------------------------------------------
@@ -603,7 +682,7 @@ def run_filter(args):
     print(report)
     with open(job.side_path("filter_summary.txt"), "w", encoding="utf-8") as handle:
         handle.write(report + "\n")
-    return 0
+    return dml_exit_code(stats)
 
 
 # ---------------------------------------------------------------------------------------
@@ -673,10 +752,11 @@ def run_prepare(args):
     skipped_path = os.path.join(out, "skipped_statements.sql")
     started = time.time()
     stats = Counter()
-    if jobs or args.keep_all:
+    if True:  # also for the counts only: it finds the statement-format changes
         stderr("reading: " + " ".join(command))
         proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=utc_env())
-        lines = io.TextIOWrapper(proc.stdout, encoding="latin-1", newline="")
+        reader = io.TextIOWrapper(proc.stdout, encoding="latin-1", newline="")
+        lines = reader
         all_handle = None
         if args.keep_all:
             all_handle = open(os.path.join(out, "all.sql"), "w", encoding="latin-1", newline="")
@@ -686,7 +766,9 @@ def run_prepare(args):
         finally:
             if all_handle is not None:
                 all_handle.close()
+            reader.close()
         error = proc.stderr.read().decode("utf-8", "replace")
+        proc.stderr.close()
         if proc.wait() != 0:
             die(f"mysqlbinlog failed: {error.strip()}")
         if error.strip():
@@ -704,8 +786,7 @@ def run_prepare(args):
         report.append("deletes: not requested (no --deletes): none written")
     if not want_insupd and not want_separate:
         report.append("inserts and updates: not requested (no --insupd): none written")
-    if jobs:
-        report += engine_warnings(stats, skipped_path)
+    report += engine_warnings(stats, skipped_path)
     for job in jobs:
         report += [""] + job.report(f"== {job.name}")
 
@@ -739,13 +820,15 @@ def run_prepare(args):
     for job in jobs:
         if job.writers:
             report.append(f"  {TOOL} apply {job.output} -- -h TARGET            (dry run, then add --execute)")
+    if jobs:
+        report.append(f"  {TOOL} verify <the same binlogs and range> -- -h TARGET   (after applying: read-only)")
     if not jobs:
         report.append("  agree on the tables, then run prepare again with --deletes and/or --insupd")
     text = "\n".join(report)
     print(text)
     with open(os.path.join(out, "summary.txt"), "w", encoding="utf-8") as handle:
         handle.write(text + "\n")
-    return 0
+    return dml_exit_code(stats)
 
 
 def describe(info):
@@ -904,7 +987,7 @@ def rebuild_binlog(sql_path, out_path, matcher=None):
 ROW_LINE_RE = re.compile(r"^### (INSERT INTO|UPDATE|DELETE FROM) (\S+)")
 
 
-def decoded_lines(args, tmp_dir):
+def decoded_lines(args, tmp_dir, encoding="utf-8"):
     """Run mysqlbinlog -vv on binlog files (with the range) or on a rebuilt SQL file"""
     mysqlbinlog = need("mysqlbinlog")
     if len(args.files) == 1 and os.path.isfile(args.files[0]) and not is_binary_binlog(args.files[0]):
@@ -918,7 +1001,7 @@ def decoded_lines(args, tmp_dir):
     proc = subprocess.Popen(command, stdout=subprocess.PIPE, env=utc_env())
     try:
         for raw in proc.stdout:
-            yield raw.decode("utf-8", "replace")
+            yield raw.decode(encoding, "replace")
     finally:
         proc.stdout.close()
         code = proc.wait()
@@ -1255,21 +1338,41 @@ def write_failed(path, index, failed, outdir):
     return {key: (w.path, w.blocks) for key, w in writers.items()}
 
 
-def feed(proc, path, label):
-    """Send the file to mysql, and show the progress"""
+DONE_MARK = "pt-binlog-backfill-done"
+DONE_RE = re.compile(r"^" + DONE_MARK + r" (\d+)\s*$")
+CONNECTION_ERRORS = {"2002", "2003", "2006", "2013", "2055"}
+STATE_FILE = "apply_state.json"
+
+
+def feed(proc, path, label, offset=0):
+    """Send the file to mysql line by line, with a progress marker after every COMMIT.
+
+    The marker prints the line number of that COMMIT in the original file (offset maps a resume
+    file back to it), so the mysql output tells how far the file got. Give the input line
+    numbers of the markers, to map mysql's error line numbers back to the file.
+    """
     size = max(os.path.getsize(path), 1)
     sent = 0
     last = time.time()
+    markers = array("L")
+    line_no = 0
+    input_no = 0
     with open(path, "rb") as handle:
-        while True:
-            chunk = handle.read(1 << 20)
-            if not chunk:
-                break
+        for line in handle:
+            line_no += 1
+            input_no += 1
+            chunk = line
+            if line.rstrip(b"\r\n") == b"COMMIT/*!*/;":
+                input_no += 1
+                markers.append(input_no)
+                if not line.endswith(b"\n"):
+                    chunk += b"\n"
+                chunk += f"SELECT '{DONE_MARK} {line_no + offset}' AS progress/*!*/;\n".encode()
             try:
                 proc.stdin.write(chunk)
             except BrokenPipeError:
                 break
-            sent += len(chunk)
+            sent += len(line)
             if time.time() - last >= 30:
                 stderr(f"  {label}: {100 * sent / size:5.1f}% sent")
                 last = time.time()
@@ -1277,31 +1380,103 @@ def feed(proc, path, label):
         proc.stdin.close()
     except BrokenPipeError:
         pass
+    return markers
 
 
 def apply_command(mysql, args):
-    options = [] if args.stop_on_error else ["--force"]
+    # no reconnect: a new session would lose the format description and the session settings
+    options = ["--unbuffered", "--skip-reconnect"]
+    if not args.stop_on_error:
+        options.append("--force")
     if args.idempotent:
         options.append("--init-command=SET SESSION rbr_exec_mode=IDEMPOTENT")
     return client_command(mysql, args.mysql_args, *options)
 
 
-def apply_one(path, outdir, args, mysql):
+def file_id(path):
+    st = os.stat(path)
+    return {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+
+
+def load_state(outroot):
+    path = os.path.join(outroot, STATE_FILE)
+    if not os.path.exists(path):
+        return {}
+    with open(path, encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def save_state(outroot, state):
+    os.makedirs(outroot, exist_ok=True)
+    path = os.path.join(outroot, STATE_FILE)
+    with open(path + ".tmp", "w", encoding="utf-8") as handle:
+        json.dump(state, handle, indent=1, sort_keys=True)
+    os.replace(path + ".tmp", path)
+
+
+def write_resume_file(path, done_line, out_path):
+    """A file that continues PATH after line DONE_LINE (a COMMIT): its header, format description
+    and session settings, then the rest of PATH as it is. Give the number of lines before the rest."""
+    header = []
+    fde = None
+    state = OrderedDict()
+    with open(path, encoding="latin-1", newline="") as handle:
+        for statement in read_statements(handle):
+            if statement.kind == "header":
+                header = statement.lines
+                continue
+            if statement.start > done_line or statement.kind == "trailer":
+                break
+            if statement.kind == "persistent":
+                state[statement.key] = statement
+            elif statement.kind == "block" and block_info(statement.lines).fde:
+                fde = statement
+    prefix = "\n".join(header) + "\n"
+    if fde is not None:
+        prefix += fde.text()
+    for statement in state.values():
+        prefix += statement.text(with_comments=False)
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    with open(path, "rb") as src, open(out_path, "wb") as out:
+        out.write(prefix.encode("latin-1"))
+        for no, line in enumerate(src, 1):
+            if no > done_line:
+                out.write(line)
+    return prefix.count("\n")
+
+
+def apply_one(path, outdir, args, mysql, entry=None):
+    """Apply one file, or with ENTRY (its saved state) the rest of it. Give (report, ok, stats, new entry)"""
     stamp = lambda: datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")  # noqa: E731
     name = os.path.basename(path)
-    index = FileIndex(path)
-    report = [f"== {name}: {len(index)} row blocks"]
+    resume_from = entry["done_line"] if entry else 0
+    run_no = entry.get("runs", 1) + 1 if entry else 1
+    if resume_from:
+        outdir = os.path.join(outdir, f"resume-{run_no}")
+        fed = os.path.join(outdir, f"{name}.from-line-{resume_from + 1}")
+        prefix_lines = write_resume_file(path, resume_from, fed)
+        offset = resume_from - prefix_lines
+    else:
+        fed, offset = path, 0
+    index = FileIndex(fed)
+    title = f"== {name}: {len(index)} row blocks"
+    if resume_from:
+        title += f" left after line {resume_from} (resume run {run_no}; the earlier lines were applied)"
+    report = [title]
     for key, count in sorted(index.per_key.items()):
         report.append(f"   {count:8}  {key}")
     ok, checks = preflight(args.mysql_args, index, args.idempotent)
     report += ["   " + line for line in checks]
     if not args.execute:
         command = apply_command(mysql, args)
-        report.append("   DRY RUN: nothing was run. Would run: " + " ".join(command) + f" < {path}")
-        return report, ok, {}
+        what = f"the rest of {path}, from line {resume_from + 1}" if resume_from else path
+        report.append("   DRY RUN: nothing was run. Would run: " + " ".join(command) + f" < {what}")
+        if resume_from:
+            os.unlink(fed)
+        return report, ok, {}, None
     if not ok:
         report.append("   not applied: fix the STOP items above")
-        return report, False, {}
+        return report, False, {}, None
 
     print("\n".join(report), flush=True)  # what is about to run, before it runs
     report = []
@@ -1312,14 +1487,42 @@ def apply_one(path, outdir, args, mysql):
     started = stamp()
     stderr(f"  {name}: START {started}")
     t0 = time.time()
+    interrupted = False
     with open(err_path, "wb") as err, open(out_path, "wb") as out:
-        proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=err)
-        feed(proc, path, name)
-        code = proc.wait()
+        # its own session: Ctrl-C stops the feeding here, and mysql finishes what it has read
+        proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=err, start_new_session=True)
+        try:
+            markers = feed(proc, fed, name, offset)
+        except KeyboardInterrupt:
+            interrupted = True
+            markers = None
+            try:
+                proc.stdin.close()
+            except BrokenPipeError:
+                pass
+            stderr(f"  {name}: interrupted: waiting for mysql to finish what it has read (Ctrl-C again to kill it)")
+        try:
+            code = proc.wait()
+        except KeyboardInterrupt:
+            interrupted = True
+            proc.kill()
+            code = proc.wait()
+    if markers is None:  # interrupted while feeding: the markers of the whole file map the part that was sent
+        markers = commit_input_lines(fed)
     ended = stamp()
+
+    done_line = resume_from
+    with open(out_path, encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            match = DONE_RE.match(line)
+            if match:
+                done_line = int(match.group(1))
+    done_fed = done_line - offset  # the same line in the fed file
+
     failed = {}
     outside = []
     codes = Counter()
+    lost = None
     with open(err_path, encoding="utf-8", errors="replace") as handle:
         for line in handle:
             match = MYSQL_ERROR_RE.match(line.rstrip("\n"))
@@ -1328,36 +1531,75 @@ def apply_one(path, outdir, args, mysql):
                     outside.append(line.rstrip("\n"))
                 continue
             code_s, _, line_s, message = match.groups()
-            block = index.block_at(int(line_s))
+            if code_s in CONNECTION_ERRORS:
+                lost = line.rstrip("\n")
+                break  # the statements after it did not run
+            input_line = int(line_s)
+            fed_line = input_line - bisect.bisect_left(markers, input_line)
+            block = index.block_at(fed_line)
             if block is None:
                 outside.append(line.rstrip("\n"))
                 continue
+            if index.ends[block] > done_fed:
+                continue  # its transaction did not commit: it runs again on resume
             if block not in failed:
                 failed[block] = (code_s, line_s, message)
                 codes[(index.key(block), code_s)] += 1
-    files = write_failed(path, index, failed, outdir) if failed else {}
+    completed = not interrupted and lost is None and not (args.stop_on_error and code != 0)
+    files = write_failed(fed, index, failed, outdir) if failed else {}
     per_failed = Counter(index.key(b) for b in failed)
+    per_not_run = Counter()
+    if not completed:
+        per_not_run = Counter(index.key(i) for i in range(len(index)) if index.ends[i] > done_fed)
     report.append(f"   START {started}  END {ended}  ({time.time() - t0:.0f}s)  mysql exit code {code}")
-    report.append(f"   {'TABLE':55} {'BLOCKS':>8} {'FAILED':>8} {'OK':>8}  ERRORS")
+    report.append(f"   {'TABLE':55} {'BLOCKS':>8} {'FAILED':>8} {'NOT RUN':>8} {'OK':>8}  ERRORS")
     for key, count in sorted(index.per_key.items()):
         errs = ", ".join(f"{c} x{n}" for (k, c), n in sorted(codes.items()) if k == key)
-        report.append(f"   {key:55} {count:8} {per_failed[key]:8} {count - per_failed[key]:8}  {errs}")
+        done = count - per_failed[key] - per_not_run[key]
+        report.append(f"   {key:55} {count:8} {per_failed[key]:8} {per_not_run[key]:8} {done:8}  {errs}")
     total_failed = len(failed)
-    report.append(f"   {'TOTAL':55} {len(index):8} {total_failed:8} {len(index) - total_failed:8}")
+    not_run = sum(per_not_run.values())
+    report.append(
+        f"   {'TOTAL':55} {len(index):8} {total_failed:8} {not_run:8} {len(index) - total_failed - not_run:8}"
+    )
     for key, (file_path, blocks) in files.items():
         report.append(f"   failed blocks of {key}: {file_path} ({blocks})")
     if outside:
         report.append("   ERRORS OUTSIDE ROW BLOCKS (check these first):")
         report += ["     " + line for line in outside[:50]]
-    if args.stop_on_error and code != 0:
-        report.append("   stopped at the first error (--stop-on-error): the blocks after it did not run")
+    new_entry = dict(file_id(path), path=os.path.abspath(path), runs=run_no, updated=ended)
+    if completed:
+        new_entry.update(status="done", done_line=0)
+    else:
+        new_entry.update(status="partial", done_line=done_line)
+        why = "interrupted" if interrupted else "connection lost: " + lost if lost else "stopped at the first error"
+        report.append(f"   NOT FINISHED ({why})")
+        report.append(f"   committed up to line {done_line} of {path}; {not_run} row blocks after it did not run")
+        report.append(f"   to continue: {TOOL} apply {path} --execute --resume --log-dir {args.log_dir} -- ...")
+        if args.stop_on_error and code != 0 and not interrupted and lost is None:
+            report.append("   the transaction with the error was rolled back: fix the cause, then resume")
     report.append(f"   mysql output: {err_path}")
-    stats = {"blocks": len(index), "failed": total_failed, "outside": len(outside)}
-    return report, True, stats
+    stats = {"blocks": len(index), "failed": total_failed, "outside": len(outside), "unfinished": int(not completed)}
+    return report, True, stats, new_entry
+
+
+def commit_input_lines(path):
+    """The input line numbers of the markers feed() puts after the COMMITs of PATH"""
+    markers = array("L")
+    input_no = 0
+    with open(path, "rb") as handle:
+        for line in handle:
+            input_no += 1
+            if line.rstrip(b"\r\n") == b"COMMIT/*!*/;":
+                input_no += 1
+                markers.append(input_no)
+    return markers
 
 
 def run_apply(args):
     mysql = need("mysql")
+    if args.resume and args.restart:
+        die("give --resume or --restart, not both")
     files = []
     for value in args.files:
         if os.path.isdir(value):
@@ -1373,22 +1615,71 @@ def run_apply(args):
         if not os.path.isfile(path):
             die(f"not a file: {path}")
     outroot = args.log_dir
+    state = load_state(outroot)
     lines = [f"{TOOL} apply  {'EXECUTE' if args.execute else 'DRY RUN'}  {len(files)} file(s)"]
     print(lines[0], flush=True)
-    totals = Counter()
-    all_ok = True
+
+    # what the log directory says was applied before
+    plan = []
+    blocked = []
     for path in files:
+        entry = state.get(os.path.abspath(path))
         stem = os.path.basename(path)
         stem = stem[:-4] if stem.endswith(".sql") else stem
-        report, ok, stats = apply_one(path, os.path.join(outroot, stem), args, mysql)
+        if entry is None or args.restart:
+            plan.append((path, stem, None))
+            continue
+        changed = {k: entry.get(k) for k in ("size", "mtime_ns")} != file_id(path)
+        what = "applied" if entry["status"] == "done" else f"partly applied, up to line {entry['done_line']}"
+        note = f"{path}: {what} on {entry.get('updated', '?')} (in {os.path.join(outroot, STATE_FILE)})"
+        if not args.resume:
+            blocked.append(note)
+            plan.append((path, stem, "blocked"))
+        elif changed:
+            blocked.append(note + ": the file has changed since then")
+            plan.append((path, stem, "blocked"))
+        elif entry["status"] == "done":
+            plan.append((path, stem, "done"))
+        else:
+            plan.append((path, stem, entry))
+    if blocked:
+        print("these files were applied before:", flush=True)
+        for note in blocked:
+            print("  " + note, flush=True)
+        if args.execute:
+            print(
+                "STOP: nothing was run. Use --resume to skip what is done and continue the rest, or --restart to "
+                "apply these files again from the start (their old logs are kept)."
+            )
+            return 2
+
+    totals = Counter()
+    all_ok = True
+    for path, stem, entry in plan:
+        if entry == "done":
+            report = [f"== {os.path.basename(path)}: already applied ({STATE_FILE}): skipped"]
+            print("\n".join(report), flush=True)
+            lines += report
+            continue
+        if entry == "blocked":  # dry run only
+            entry = None
+        outdir = os.path.join(outroot, stem)
+        if args.execute and args.restart and os.path.isdir(outdir):
+            os.rename(outdir, f"{outdir}.old-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}")
+        report, ok, stats, new_entry = apply_one(path, outdir, args, mysql, entry)
         all_ok = all_ok and ok
         totals.update(stats)
         print("\n".join(report), flush=True)
         lines += report
+        if new_entry is not None:
+            state[os.path.abspath(path)] = new_entry
+            save_state(outroot, state)
+            if new_entry["status"] != "done":
+                break  # the files after it may depend on it
     if args.execute:
         lines.append(
             f"TOTAL: {totals['blocks']} blocks, {totals['failed']} failed, "
-            f"{totals['outside']} errors outside row blocks"
+            f"{totals['outside']} errors outside row blocks, {totals['unfinished']} file(s) not finished"
         )
         lines.append("A failed BINLOG block changes none of its rows: the whole statement is rolled back.")
         print("\n".join(lines[-2:]))
@@ -1398,9 +1689,386 @@ def run_apply(args):
         print(f"summary: {os.path.join(outroot, 'summary.txt')}")
     if not all_ok:
         return 2
+    if args.execute and totals["unfinished"]:
+        return 3
     if args.execute and (totals["failed"] or totals["outside"]):
         return 1
     return 0
+
+
+# ---------------------------------------------------------------------------------------
+# verify: does the target hold the rows the binlogs describe? (read-only)
+# ---------------------------------------------------------------------------------------
+VALUE_RE = re.compile(r"^###\s+@(\d+)=(.*)$")
+UNSIGNED_RE = re.compile(r"^(-?[0-9.eE+-]+) \((\d+)\)")
+NUMBER_RE = re.compile(r"^-?\d+(\.\d+)?([eE][+-]?\d+)?$")
+STRING_ESCAPES = {"n": b"\n", "t": b"\t", "r": b"\r", "0": b"\0", "b": b"\b", "Z": b"\x1a"}
+INT_TYPES = {"tinyint", "smallint", "mediumint", "int", "integer", "bigint"}
+TEXT_TYPES = {"char", "varchar", "tinytext", "text", "mediumtext", "longtext"}
+BINARY_TYPES = {"binary", "varbinary", "tinyblob", "blob", "mediumblob", "longblob"}
+
+
+def parse_value(text):
+    """A value as mysqlbinlog -vv prints it (text is latin-1, one character per byte).
+
+    Give None for NULL, ("s", bytes) for a quoted string, ("b", "0101") for b'...', or
+    ("n", token, unsigned value or None) for a number.
+    """
+    if text.startswith("NULL"):
+        return None
+    if text.startswith("'"):
+        out = bytearray()
+        i = 1
+        while i < len(text):
+            ch = text[i]
+            if ch == "\\" and i + 1 < len(text):
+                nxt = text[i + 1]
+                if nxt == "x" and re.match(r"[0-9a-fA-F]{2}", text[i + 2 : i + 4]):
+                    out.append(int(text[i + 2 : i + 4], 16))
+                    i += 4
+                    continue
+                out += STRING_ESCAPES.get(nxt, nxt.encode("latin-1"))
+                i += 2
+                continue
+            if ch == "'":
+                return ("s", bytes(out))
+            out.append(ord(ch))
+            i += 1
+        raise ValueError("unterminated string")
+    if text.startswith("b'"):
+        return ("b", text[2 : text.index("'", 2)])
+    match = UNSIGNED_RE.match(text)
+    if match:
+        return ("n", match.group(1), match.group(2))
+    return ("n", text.split()[0], None)
+
+
+def decoded_row_events(lines):
+    """(kind I/U/D, db.table, before {ordinal: value}, after {ordinal: value}) from mysqlbinlog -vv output"""
+    event = None
+    section = None
+    for line in lines:
+        line = line.rstrip("\n")
+        match = ROW_LINE_RE.match(line) if line.startswith("### ") else None
+        if match or not line.startswith("###"):
+            if event is not None:
+                yield event
+                event = None
+            if match:
+                kind = match.group(1).split()[0][0]
+                event = (kind, match.group(2).replace("`", ""), {}, {})
+                section = event[3] if kind == "I" else event[2]
+            continue
+        if event is None:
+            continue
+        body = line[3:].strip()
+        if body == "WHERE":
+            section = event[2]
+        elif body == "SET":
+            section = event[3]
+        else:
+            value = VALUE_RE.match(line)
+            if value:
+                section[int(value.group(1))] = parse_value(value.group(2))
+    if event is not None:
+        yield event
+
+
+def quote_name(name):
+    return "`" + name.replace("`", "``") + "`"
+
+
+class TableSchema:
+    """Columns and key of a target table, from information_schema"""
+
+    def __init__(self, table, columns, key):
+        self.table = table
+        self.columns = columns  # ordinal -> (name, data_type, unsigned, charset, octet_length)
+        self.key = key  # ordinals of the primary key (or a unique NOT NULL key)
+        self.sql = ".".join(quote_name(p) for p in table.split(".", 1))
+
+
+def target_schema(mysql_args, table):
+    db, name = table.split(".", 1)
+    lit = lambda v: "X'" + v.encode("utf-8").hex() + "'"  # noqa: E731
+    rows = mysql_query(
+        mysql_args,
+        "SELECT ORDINAL_POSITION, COLUMN_NAME, DATA_TYPE, COLUMN_TYPE LIKE '%unsigned%', "
+        "IFNULL(CHARACTER_SET_NAME, 'binary'), IFNULL(CHARACTER_OCTET_LENGTH, 0), IS_NULLABLE "
+        f"FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = {lit(db)} AND TABLE_NAME = {lit(name)} "
+        "ORDER BY ORDINAL_POSITION",
+    )
+    if not rows:
+        return None
+    columns = {int(r[0]): (r[1], r[2].lower(), r[3] == "1", r[4], int(r[5] or 0)) for r in rows}
+    nullable = {r[1]: r[6] == "YES" for r in rows}
+    by_name = {v[0]: k for k, v in columns.items()}
+    keys = mysql_query(
+        mysql_args,
+        "SELECT INDEX_NAME, COLUMN_NAME FROM information_schema.STATISTICS "
+        f"WHERE TABLE_SCHEMA = {lit(db)} AND TABLE_NAME = {lit(name)} AND NON_UNIQUE = 0 "
+        "ORDER BY INDEX_NAME = 'PRIMARY' DESC, INDEX_NAME, SEQ_IN_INDEX",
+    )
+    indexes = OrderedDict()
+    for index_name, column in keys:
+        indexes.setdefault(index_name, []).append(column)
+    key = None
+    for index_name, cols in indexes.items():
+        if index_name == "PRIMARY" or all(not nullable.get(c, True) for c in cols):
+            if all(c in by_name for c in cols):
+                key = [by_name[c] for c in cols]
+                break
+    return TableSchema(table, columns, key)
+
+
+def number(value, unsigned):
+    token = value[2] if unsigned and value[2] is not None else value[1]
+    if not NUMBER_RE.match(token):
+        raise ValueError(f"not a number: {token}")
+    return token
+
+
+def sql_text(value):
+    return "'" + value[1].decode("latin-1").replace("\\", "\\\\").replace("'", "''") + "'"
+
+
+def match_condition(column, value):
+    """A SQL condition: true when the column holds the value as the binlog printed it. None: cannot compare"""
+    name, data_type, unsigned, charset, octets = column
+    col = quote_name(name)
+    if value is None:
+        return f"{col} IS NULL"
+    kind = value[0]
+    if data_type in INT_TYPES or data_type in ("decimal", "year"):
+        return f"{col} <=> {number(value, unsigned and data_type in INT_TYPES)}" if kind == "n" else None
+    if data_type in ("float", "double"):
+        if kind != "n":
+            return None
+        token = number(value, False)
+        tol = "1e-5" if data_type == "float" else "1e-12"
+        return f"({col} IS NOT NULL AND ABS({col} - {token}) <= {tol} * GREATEST(1, ABS({token})))"
+    if data_type == "timestamp":
+        return f"{col} <=> FROM_UNIXTIME({number(value, False)})" if kind == "n" else None
+    if data_type == "date" and kind == "s":
+        return f"{col} <=> {sql_text(('s', value[1].replace(b':', b'-')))}"
+    if data_type in ("datetime", "time") and kind == "s":
+        return f"{col} <=> {sql_text(value)}"
+    if data_type == "enum" and kind == "n":
+        return f"{col} + 0 <=> {number(value, False)}"
+    if data_type == "set" and kind == "b":
+        return f"{col} + 0 <=> b'{value[1]}' + 0"
+    if data_type == "bit" and kind == "b":
+        return f"{col} <=> b'{value[1]}'"
+    if data_type == "json" and kind == "s":
+        return f"{col} <=> CAST(CONVERT(X'{value[1].hex()}' USING utf8mb4) AS JSON)"
+    if kind == "s":
+        if data_type == "binary":  # stored padded with 0x00, logged without the padding
+            return f"TRIM(TRAILING 0x00 FROM CAST({col} AS BINARY)) <=> TRIM(TRAILING 0x00 FROM X'{value[1].hex()}')"
+        return f"CAST({col} AS BINARY) <=> X'{value[1].hex()}'"
+    return None
+
+
+def key_condition(column, value):
+    """Like match_condition, written so that the index on the column can be used"""
+    name, data_type, unsigned, charset, octets = column
+    if value is not None and value[0] == "s" and (data_type in TEXT_TYPES or data_type in BINARY_TYPES):
+        raw = value[1]
+        if data_type == "binary" and octets:
+            raw = raw.ljust(octets, b"\0")
+        introducer = "_binary" if charset == "binary" else "_" + charset
+        return f"{quote_name(name)} = {introducer} X'{raw.hex()}'"
+    return match_condition(column, value)
+
+
+def show_value(value):
+    if value is None:
+        return "NULL"
+    if value[0] == "s":
+        return "'" + value[1].decode("utf-8", "replace") + "'"
+    if value[0] == "b":
+        return f"b'{value[1]}'"
+    return value[2] or value[1]
+
+
+def mysql_rows_stdin(mysql_args, sql):
+    """Run SQL from stdin (it can be large); give the rows"""
+    mysql = need("mysql")
+    proc = subprocess.run(
+        client_command(mysql, mysql_args, "-N", "-B"),
+        input=sql.encode("utf-8", "surrogateescape"),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.decode("utf-8", "replace").strip())
+    return [line.split("\t") for line in proc.stdout.decode("utf-8", "replace").splitlines()]
+
+
+def expected_rows(args):
+    """The final state of every row the range touched: {table: {key: None (deleted) or {ordinal: value}}}"""
+    matcher = TableMatcher(read_table_list(args.include), read_table_list(args.exclude))
+    schemas = {}
+    expected = defaultdict(OrderedDict)
+    notes = OrderedDict()
+    events = 0
+    for kind, table, before, after in decoded_row_events(decoded_lines(args, args.tmp_dir, "latin-1")):
+        if not matcher(table) or table in notes:
+            continue
+        if table not in schemas:
+            try:
+                schemas[table] = target_schema(args.mysql_args, table)
+            except RuntimeError as err:
+                die(f"cannot read the target's schema: {err}")
+            schema = schemas[table]
+            if schema is None:
+                notes[table] = "not on the target"
+                continue
+            if schema.key is None:
+                notes[table] = "no primary key or unique NOT NULL key: not verified"
+                continue
+        schema = schemas[table]
+        image = after if kind == "I" else before
+        width = max(list(before) + list(after) or [0])
+        if width > len(schema.columns):
+            notes[table] = f"the binlog has {width} columns, the target {len(schema.columns)}: not verified"
+            expected.pop(table, None)
+            continue
+        try:
+            key = tuple(image[o] for o in schema.key)
+        except KeyError:
+            notes[table] = "the row images lack key columns: not verified"
+            expected.pop(table, None)
+            continue
+        events += 1
+        rows = expected[table]
+        if kind == "I":
+            rows[key] = dict(after)
+        elif kind == "D":
+            rows[key] = None
+        else:
+            new = dict(rows.get(key) or {})
+            new.update(before)
+            new.update(after)
+            new_key = tuple(new[o] for o in schema.key)
+            if new_key != key:
+                rows[key] = None
+                rows.pop(new_key, None)  # keep the order of the last change
+            rows[new_key] = new
+    return expected, schemas, notes, events
+
+
+def verify_batches(schema, rows, batch_rows, batch_bytes):
+    """SELECTs of up to batch_rows rows: each gives (n, '=' or '=ordinals,...', 'MISSING', 'EXTRA')"""
+    parts, keys = [], []
+    size = 0
+    for key, values in rows.items():
+        n = len(parts)  # the row's number within its batch
+        where = " AND ".join(key_condition(schema.columns[o], v) for o, v in zip(schema.key, key))  # noqa: B905
+        if values is None:
+            part = f"SELECT {n}, IF(EXISTS(SELECT 1 FROM {schema.sql} WHERE {where}), 'EXTRA', '=')"
+        else:
+            checks = []
+            for ordinal, value in sorted(values.items()):
+                cond = match_condition(schema.columns[ordinal], value)
+                if cond is not None:
+                    checks.append(f"IF({cond}, NULL, '{ordinal}')")
+            diff = f"CONCAT_WS(',', {', '.join(checks)})" if checks else "''"
+            found = f"(SELECT CONCAT('=', {diff}) FROM {schema.sql} WHERE {where} LIMIT 1)"
+            part = f"SELECT {n}, IFNULL({found}, 'MISSING')"
+        parts.append(part)
+        keys.append(key)
+        size += len(part)
+        if len(parts) >= batch_rows or size >= batch_bytes:
+            yield keys, " UNION ALL\n".join(parts)
+            parts, keys, size = [], [], 0
+    if parts:
+        yield keys, " UNION ALL\n".join(parts)
+
+
+def run_verify(args):
+    try:
+        target = mysql_query(args.mysql_args, "SELECT @@hostname, @@port, @@server_id, @@version")[0]
+    except (RuntimeError, IndexError) as err:
+        die(f"cannot connect to the target: {err}")
+    stderr("reading the row changes (mysqlbinlog -vv)")
+    expected, schemas, notes, events = expected_rows(args)
+    started = time.time()
+    session = "SET SESSION TRANSACTION READ ONLY; SET SESSION time_zone = '+00:00';\n"
+    totals = Counter()
+    per_table = OrderedDict()
+    details = []
+    for table in sorted(expected):
+        schema, rows = schemas[table], expected[table]
+        count = Counter(rows=len(rows))
+        for keys, sql in verify_batches(schema, rows, args.batch_rows, 4 << 20):
+            try:
+                result = mysql_rows_stdin(args.mysql_args, session + sql + ";\n")
+            except RuntimeError as err:
+                die(f"{table}: the check query failed: {err}")
+            for n, outcome in result:
+                key = keys[int(n)]
+                shown = ", ".join(f"{schema.columns[o][0]}={show_value(v)}" for o, v in zip(schema.key, key))  # noqa: B905
+                if outcome == "=":
+                    count["ok"] += 1
+                elif outcome == "MISSING":
+                    count["missing"] += 1
+                    details.append(f"MISSING    {table}  {shown}  (the binlogs leave it in place; the target lacks it)")
+                elif outcome == "EXTRA":
+                    count["extra"] += 1
+                    details.append(f"EXTRA      {table}  {shown}  (the binlogs delete it; the target still has it)")
+                elif outcome.startswith("="):
+                    count["different"] += 1
+                    cols = [schema.columns[int(o)][0] for o in outcome[1:].split(",")]
+                    details.append(f"DIFFERENT  {table}  {shown}  columns: {', '.join(cols)}")
+        per_table[table] = count
+        totals.update(count)
+
+    host, port, server_id, version = target
+    lines = [
+        f"{TOOL} verify  {datetime.now(timezone.utc):%Y-%m-%d %H:%M:%S} UTC  (read-only)",
+        f"target: {host}:{port}  server_id {server_id}  version {version}",
+        f"row changes read: {events}; rows checked: {totals['rows']}; time {time.time() - started:.0f}s",
+        "",
+        f"{'TABLE':55} {'ROWS':>9} {'OK':>9} {'MISSING':>9} {'EXTRA':>9} {'DIFFERENT':>9}",
+    ]
+    for table, c in per_table.items():
+        lines.append(
+            f"{table:55} {c['rows']:9} {c['ok']:9} {c['missing']:9} {c['extra']:9} {c['different']:9}"
+        )
+    lines.append(
+        f"{'TOTAL':55} {totals['rows']:9} {totals['ok']:9} {totals['missing']:9} {totals['extra']:9} "
+        f"{totals['different']:9}"
+    )
+    for table, note in notes.items():
+        lines.append(f"{table:55} {note}")
+    bad = totals["missing"] + totals["extra"] + totals["different"]
+    lines.append("")
+    if bad:
+        lines.append(f"{bad} rows differ from the final state in the binlogs:")
+        lines += ["  " + d for d in details[: args.show]]
+        if len(details) > args.show:
+            lines.append(f"  ... {len(details) - args.show} more")
+        lines.append(
+            "Rows changed on the target after the replay (by the application) differ too: check those before "
+            "fixing anything."
+        )
+    elif totals["rows"]:
+        lines.append("every row the binlogs touched matches its final state in the binlogs")
+    else:
+        lines.append("no row to check: no row change of the chosen tables in the range")
+    if notes:
+        lines.append(f"WARNING: {len(notes)} tables were not verified (see above)")
+    text = "\n".join(lines)
+    print(text)
+    if args.output:
+        with open(args.output, "w", encoding="utf-8") as handle:
+            handle.write(text + "\n")
+            if len(details) > args.show:
+                handle.write("\nall differences:\n" + "\n".join("  " + d for d in details) + "\n")
+    if bad:
+        return 1
+    return 3 if notes else 0
 
 
 # ---------------------------------------------------------------------------------------
@@ -1549,7 +2217,35 @@ def build_parser():
         "(a multi-row delete then deletes the rows that exist); those errors are not reported",
     )
     p.add_argument("--include-failed", action="store_true", help="Also run *.failed.sql files found in directories")
+    p.add_argument(
+        "--resume",
+        action="store_true",
+        help="Continue after an interruption: skip the files the log directory says are done, and run the rest of "
+        "a partly applied file from its last committed transaction",
+    )
+    p.add_argument(
+        "--restart",
+        action="store_true",
+        help="Apply files again from the start although the log directory says they were applied (old logs kept)",
+    )
     p.set_defaults(func=run_apply)
+
+    p = sub.add_parser(
+        "verify",
+        help="Check that the target holds the final state of every row the binlogs changed (read-only)",
+        description="Read the row changes of the range (binlogs, or one SQL file such as all.sql or a replay "
+        "file), work out the final state of every row they touched, and compare it with the target by key: "
+        "rows that should exist and are MISSING, rows that should be deleted and are still there (EXTRA), and "
+        "rows with DIFFERENT values. Only SELECTs are run, in a read-only session.",
+    )
+    add_range_arguments(p)
+    p.add_argument("--include", action="append", help="Tables to verify: file or comma list of db.table or db.*")
+    p.add_argument("--exclude", action="append", help="Tables to leave out")
+    p.add_argument("--show", type=int, default=20, help="Differences to show on the screen (default 20)")
+    p.add_argument("--batch-rows", type=int, default=200, help="Rows per check query (default 200)")
+    p.add_argument("-o", "--output", help="Also write the report, with every difference, to this file")
+    p.add_argument("--tmp-dir", default=".", help="Where to write a temporary binlog for a SQL file")
+    p.set_defaults(func=run_verify)
 
     p = sub.add_parser("decode", help="Show the rows of a SQL file in readable form")
     p.add_argument("input", help="SQL file with BINLOG blocks (extract, filter or a .failed.sql file)")

@@ -19,9 +19,16 @@ clients (8.0 or newer is best).
   its `server_id` is the one that wrote the binlogs (that is, the target looks like the source).
   It warns when the user lacks `REPLICATION_APPLIER` (error 1227 otherwise).
 - `download`, `locate`, `extract`, `counts`, `filter` and `decode` only read binlogs and files.
+  `verify` runs only SELECTs, in a `READ ONLY` session.
 - DDL and statement-based statements are never replayed: `filter` puts them aside in a
   `skipped_statements.sql` file. Changes to `mysql`, `sys` and `performance_schema` tables
   (such as the RDS heartbeat) are always dropped.
+- **Statement-format data changes are an error, not a footnote.** If an `INSERT`, `UPDATE`,
+  `DELETE`, `REPLACE` or `LOAD DATA` was logged as a statement (binlog_format `STATEMENT` or
+  `MIXED`), its rows are not in the replay files. `prepare` and `filter` then print an `ERROR`
+  with the count per table, and exit with code 1.
+- `apply --execute` remembers what it applied (`apply_state.json` in the log directory). Run
+  again on the same files, it stops instead of applying them twice: use `--resume` or `--restart`.
 
 ## Commands
 
@@ -34,6 +41,7 @@ clients (8.0 or newer is best).
 | `counts` | Inserted, updated and deleted **rows** per table, in binlogs or in any SQL file |
 | `filter` | Keep change types (`--mode delete/insert/update/insupd/insdel/all`) and tables (`--include`, `--exclude`), in one file in original order, or one file per table (`--split`) |
 | `apply` | Run SQL files on the target, one `mysql --force` session per file; map every error back to its table; write `<db.table>.failed.sql` files that run on their own |
+| `verify` | Check that the target holds the final state of every row the binlogs changed: missing rows, rows that should be gone, different values (read-only) |
 | `decode` | Show the rows of any SQL file (extract, filter or failed file) as readable statements |
 
 Connection options go after `--` and are passed to `mysql`/`mysqlbinlog`; without them
@@ -130,8 +138,8 @@ A table list file has one `db.table` per line; `db.*` patterns, backticks, blank
    target: target-1:3306  version 8.0.28  server_id 202  server_uuid ...
    user: backfill@%  read_only=0 super_read_only=0 log_bin=1
    START 2026-12-16 08:31:25 UTC  END 2026-12-16 08:31:25 UTC  (0s)  mysql exit code 0
-   TABLE                       BLOCKS   FAILED       OK  ERRORS
-   db1.t1                           5        2        3  1032 x2
+   TABLE                       BLOCKS   FAILED  NOT RUN       OK  ERRORS
+   db1.t1                           5        2        0        3  1032 x2
    failed blocks of db1.t1: logs/db1.t1/db1.t1.failed.sql (2)
 ```
 
@@ -151,6 +159,63 @@ Common errors:
 | 1062 Duplicate entry | The inserted row is already there | Compare the row on both servers; usually skip |
 | 1452 Cannot add or update a child row | Parent row missing (foreign key) | Apply the parent's changes first, then re-run this failed file |
 | 1227 Access denied | No `REPLICATION_APPLIER` | `GRANT REPLICATION_APPLIER ON *.* TO \`user\`@\`host\`;` |
+
+## Interrupted runs: `--resume`
+
+`apply --execute` sends a small marker (`SELECT 'pt-binlog-backfill-done <line>'`) after every
+`COMMIT`, so the mysql output says exactly which transactions committed. It records that in
+`apply_state.json` in the log directory. When a run stops early (Ctrl-C, a lost connection, or
+the first error with `--stop-on-error`), the report says `NOT FINISHED`, the line it got to,
+and how many blocks did not run, and `apply` exits with code 3.
+
+```
+pt-binlog-backfill.py apply job/insupd.sql --execute --resume -- -h TARGET
+```
+
+- `--resume` skips the files that are done and runs the rest of a partly applied file, from
+  the transaction after the last committed one. It writes that rest as a new file, with the
+  header, format description and session settings it needs, under `<log dir>/<file>/resume-N/`.
+- The transaction that was running when the run stopped was rolled back, so it runs again.
+  Nothing runs twice.
+- `--restart` applies the files again from the start. The old logs are kept as `<dir>.old-<time>`.
+- Without either, running files that the state file lists stops with nothing done.
+- The tool turns off mysql's automatic reconnect: a new session would lose the format
+  description and the session settings, so a lost connection now stops the file cleanly.
+- `--resume` refuses a file that changed (size or time) since it was partly applied.
+
+## Checking the result: `verify`
+
+```
+pt-binlog-backfill.py verify binlogs/mysql-bin.* --start-file mysql-bin.000120 --start-position 4 \
+    -o verify.txt -- -h TARGET
+```
+
+It reads the row changes of the range (the same range options as `prepare`; or one SQL file
+such as `all.sql`), works out the final state of every row they touched, and compares it with
+the target by primary key (or a unique NOT NULL key):
+
+```
+TABLE                                                        ROWS        OK   MISSING     EXTRA DIFFERENT
+rs.t                                                         4000      3996         1         1         2
+TOTAL                                                        4000      3996         1         1         2
+
+4 rows differ from the final state in the binlogs:
+  MISSING    rs.t  id=1  (the binlogs leave it in place; the target lacks it)
+  EXTRA      rs.t  id=2  (the binlogs delete it; the target still has it)
+  DIFFERENT  rs.t  id=3  columns: v
+```
+
+- Only the rows the binlogs touched are checked, and only SELECTs run, in a read-only session.
+- Values are compared as MySQL stores them: strings byte for byte, numbers, dates, times,
+  `TIMESTAMP` (in UTC), `ENUM`, `SET`, `BIT`, `JSON`. `FLOAT` and `DOUBLE` allow a tiny rounding
+  difference.
+- Use `--include`/`--exclude` to check only the tables that were replayed.
+- Rows that the application changed on the target after the replay show as different too.
+- Tables without a primary key (or unique NOT NULL key), tables missing on the target, and
+  tables with more columns in the binlog than on the target are listed as not verified.
+- Exit code: 0 all match, 1 differences, 3 some tables could not be verified.
+- It keeps the expected state of the touched rows in memory: for tens of millions of rows,
+  verify a few tables at a time.
 
 ## Order, and `--idempotent`
 
@@ -186,5 +251,8 @@ python3 -m unittest discover -s tests
 `tests/data/mysql-bin.000002` is a real binlog from a test server, and `tests/data/sample.sql`
 its `mysqlbinlog --skip-gtids` output. The tool
 was also tested end to end on two local MySQL 9.7 servers: extract by position and by
-GTID, locate by GTID and by time, prepare (same files as extract + filter), counts, filter (combined, split, mixed, DDL), apply with error
-mapping, failed-file re-runs, `--idempotent`, the source-server safety stop, and foreign keys.
+GTID, locate by GTID and by time, prepare (same files as extract + filter), counts, filter
+(combined, split, mixed, DDL, statement-format DML), apply with error mapping, failed-file
+re-runs, `--idempotent`, the source-server safety stop, foreign keys, `--resume` after Ctrl-C
+and after a killed connection (the target then matched the source), and `verify` on every
+column type with and without differences.
