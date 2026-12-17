@@ -336,13 +336,14 @@ class TestVerifyHelpers(unittest.TestCase):
         self.assertEqual(events[2][1], "app.t")
 
     def test_conditions(self):
-        col = lambda t, unsigned=False, cs="utf8mb4", octets=0: ("c", t, unsigned, cs, octets)  # noqa: E731
+        col = lambda t, unsigned=False, cs="utf8mb4", octets=0: ("c", t, unsigned, cs, octets, ())  # noqa: E731
         self.assertEqual(bbf.match_condition(col("int", True), ("n", "-1", "4294967295")), "`c` <=> 4294967295")
         self.assertEqual(bbf.match_condition(col("int"), ("n", "-1", "4294967295")), "`c` <=> -1")
         self.assertEqual(bbf.match_condition(col("date"), ("s", b"2026:01:02")), "`c` <=> '2026-01-02'")
         self.assertEqual(bbf.match_condition(col("timestamp"), ("n", "17.5", None)), "`c` <=> FROM_UNIXTIME(17.5)")
         self.assertEqual(bbf.match_condition(col("varchar"), ("s", b"a'")), "CAST(`c` AS BINARY) <=> X'6127'")
         self.assertEqual(bbf.match_condition(col("int"), None), "`c` IS NULL")
+        self.assertEqual(bbf.key_condition(col("int"), ("n", "5", None)), "`c` = 5")
         self.assertEqual(bbf.key_condition(col("varchar"), ("s", b"ab")), "`c` = _utf8mb4 X'6162'")
         binary = col("binary", cs="binary", octets=3)
         self.assertEqual(bbf.key_condition(binary, ("s", b"A")), "`c` = _binary X'410000'")
@@ -350,8 +351,115 @@ class TestVerifyHelpers(unittest.TestCase):
             bbf.match_condition(col("int"), ("n", "1);DROP", None))
 
 
+class TestSchemaAndVersion(unittest.TestCase):
+    def test_table_map_columns(self):
+        columns = {}
+        for statement in statements():
+            if statement.kind == "block":
+                columns.update(bbf.block_info(statement.lines).columns)
+        self.assertEqual(columns["app.a"], [3, 15])  # INT, VARCHAR
+        self.assertEqual(columns["app.child"], [3, 3])
+
+    def test_table_map_enum_and_set_come_from_the_metadata(self):
+        # 3 columns: CHAR(10) (254, real type 0xfe), ENUM (254, real 0xf7), SET (254, real 0xf8)
+        body = bytes(8) + b"\x02db\x00\x01t\x00" + b"\x03" + bytes([254, 254, 254]) + b"\x06"
+        body += bytes([0xFE, 40, 0xF7, 1, 0xF8, 1])
+        self.assertEqual(bbf.table_map_columns(body, 8 + 4 + 3), [254, 247, 248])
+
+    def test_versions(self):
+        self.assertEqual(bbf.version_tuple("8.0.mysql_aurora.3.05.2"), (8, 0, 0))
+        self.assertEqual(bbf.version_tuple("8.0.36-28"), (8, 0, 36))
+        self.assertEqual(bbf.binlog_server_version(str(HERE / "data" / "mysql-bin.000002")), "9.7.1")
+
+
+class TestThrottleHelpers(unittest.TestCase):
+    def test_replica_args(self):
+        args = ["--defaults-file=/a.cnf", "-h", "target", "-P3306", "--socket=/s", "-u", "x"]
+        self.assertEqual(
+            bbf.replica_args(args, "r1:3307"), ["--defaults-file=/a.cnf", "-u", "x", "-h", "r1", "-P", "3307"]
+        )
+        self.assertEqual(bbf.replica_args(["--host=t"], "r2"), ["-h", "r2"])
+
+    def test_sleep_every(self):
+        args = Namespace(sleep=0.001, sleep_every=3, max_lag=None, max_threads_running=None, check_interval=1,
+                         mysql_args=[], replica=None)
+        throttle = bbf.Throttle(args)
+        self.assertTrue(throttle.active())
+        slept = []
+        original = bbf.time.sleep
+        bbf.time.sleep = slept.append
+        try:
+            for _ in range(7):
+                throttle.at_commit()
+        finally:
+            bbf.time.sleep = original
+        self.assertEqual(slept, [0.001, 0.001])
+
+
+class TestPlainSql(unittest.TestCase):
+    def test_literals(self):
+        col = lambda t, cs="utf8mb4", members=(): ("c", t, False, cs, 0, members)  # noqa: E731
+        self.assertEqual(bbf.value_literal(col("varchar"), ("s", "it's é".encode())), "'it''s é'")
+        self.assertEqual(bbf.value_literal(col("varchar"), ("s", b"a\\b")), "_utf8mb4 X'615c62'")
+        self.assertEqual(bbf.value_literal(col("varchar"), ("s", b"a\nb")), "_utf8mb4 X'610a62'")
+        self.assertEqual(bbf.value_literal(col("varchar", "latin1"), ("s", b"\xe9")), "_latin1 X'e9'")
+        self.assertEqual(bbf.value_literal(col("enum", members=("x", "y")), ("n", "2", None)), "'y'")
+        self.assertEqual(bbf.value_literal(col("set", members=("a", "b", "c")), ("b", "00000101")), "'a,c'")
+        self.assertEqual(bbf.value_literal(col("timestamp"), ("n", "1767323045.12", None)), "'2026-01-02 03:04:05.12'")
+        self.assertEqual(bbf.value_literal(col("date"), ("s", b"2026:01:02")), "'2026-01-02'")
+        self.assertEqual(bbf.value_literal(col("json"), ("s", b'{"a": 1}')), "CAST('{\"a\": 1}' AS JSON)")
+        self.assertEqual(bbf.value_literal(col("varbinary", "binary"), ("s", b"A")), "X'41'")
+        self.assertEqual(bbf.enum_members("enum('a','b''c')".encode().hex()), ("a", "b'c"))
+
+    def test_statements(self):
+        schema = bbf.TableSchema("db.t", {1: ("id", "int", False, "binary", 0, ()),
+                                          2: ("v", "varchar", False, "utf8mb4", 0, ())}, [1])
+        args = Namespace(idempotent=False, where="key")
+        one, two = ("n", "1", None), ("n", "2", None)
+        self.assertEqual(bbf.row_statement(schema, "I", {}, {1: one, 2: ("s", b"a")}, args),
+                         "INSERT INTO `db`.`t` (`id`, `v`) VALUES (1, 'a')")
+        self.assertEqual(bbf.row_statement(schema, "U", {1: one, 2: ("s", b"a")}, {1: one, 2: ("s", b"b")}, args),
+                         "UPDATE `db`.`t` SET `v` = 'b' WHERE `id` = 1 LIMIT 1")
+        self.assertIsNone(bbf.row_statement(schema, "U", {1: one}, {1: one}, args))
+        self.assertEqual(bbf.row_statement(schema, "D", {1: two, 2: None}, {}, Namespace(where="full")),
+                         "DELETE FROM `db`.`t` WHERE `id` = 2 AND `v` IS NULL LIMIT 1")
+        args.idempotent = True
+        self.assertTrue(bbf.row_statement(schema, "I", {}, {1: one, 2: None}, args).endswith(
+            "ON DUPLICATE KEY UPDATE `v` = VALUES(`v`)"))
+
+    def test_apply_indexes_plain_statements(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            path = os.path.join(tmp, "plain.sql")
+            Path(path).write_text(
+                "DELIMITER /*!*/;\n# at 1\nSET @@session.time_zone = '+00:00'/*!*/;\n"
+                "BEGIN\n/*!*/;\nINSERT INTO `db`.`t` (`id`) VALUES (1)\n/*!*/;\n"
+                "DELETE FROM `db`.`u` WHERE `id` = 2 LIMIT 1\n/*!*/;\nCOMMIT/*!*/;\nDELIMITER ;\n"
+            )
+            index = bbf.FileIndex(path)
+            self.assertEqual(len(index), 2)
+            self.assertEqual(index.binlog_blocks, 0)
+            self.assertEqual(dict(index.per_key), {"db.t": 1, "db.u": 1})
+            files = bbf.write_failed(path, index, {1: ("1451", "7", "fk")}, tmp)
+            text = Path(files["db.u"][0]).read_text()
+            self.assertIn("time_zone = '+00:00'", text)
+            self.assertIn("DELETE FROM `db`.`u`", text)
+            self.assertNotIn("INSERT", text)
+        finally:
+            shutil.rmtree(tmp)
+
+
 @unittest.skipUnless(shutil.which("mysqlbinlog"), "mysqlbinlog is not installed")
 class TestWithMysqlbinlog(unittest.TestCase):
+    def test_sql_file_keeps_its_transactions(self):
+        args = Namespace(files=[str(SAMPLE)])
+        kinds = [e[0] for e in bbf.decoded_row_events(bbf.decoded_lines(args, tempfile.gettempdir()), True)]
+        self.assertEqual(kinds[0], "B")
+        self.assertEqual(kinds[-1], "C")
+        self.assertEqual(kinds.count("B"), kinds.count("C"))
+        # the last transaction of sample.sql: DELETE app.a 6 and INSERT app.parent 4 together
+        self.assertEqual(kinds[-4:], ["B", "D", "I", "C"])
+
     def test_rebuild_and_counts(self):
         with tempfile.TemporaryDirectory() as tmp:
             args = Namespace(

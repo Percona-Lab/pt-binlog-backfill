@@ -19,7 +19,14 @@ clients (8.0 or newer is best).
   its `server_id` is the one that wrote the binlogs (that is, the target looks like the source).
   It warns when the user lacks `REPLICATION_APPLIER` (error 1227 otherwise).
 - `download`, `locate`, `extract`, `counts`, `filter` and `decode` only read binlogs and files.
-  `verify` runs only SELECTs, in a `READ ONLY` session.
+  `verify` and `conflicts` run only SELECTs, in a `READ ONLY` session. `to-sql` only reads
+  `information_schema` (for the column names).
+- Before applying, `apply` compares the column count and types of every table in the file (from
+  the binlog's table map events) with the target's tables, and stops on a difference
+  (`--schema-check warn` or `off` to go on). Row events of a table with other columns would fail,
+  or land in the wrong columns.
+- A warning is printed when `mysqlbinlog` is older than the server that wrote the binlogs, or is
+  MariaDB's: it may not read newer events.
 - DDL and statement-based statements are never replayed: `filter` puts them aside in a
   `skipped_statements.sql` file. Changes to `mysql`, `sys` and `performance_schema` tables
   (such as the RDS heartbeat) are always dropped.
@@ -41,6 +48,8 @@ clients (8.0 or newer is best).
 | `counts` | Inserted, updated and deleted **rows** per table, in binlogs or in any SQL file |
 | `filter` | Keep change types (`--mode delete/insert/update/insupd/insdel/all`) and tables (`--include`, `--exclude`), in one file in original order, or one file per table (`--split`) |
 | `apply` | Run SQL files on the target, one `mysql --force` session per file; map every error back to its table; write `<db.table>.failed.sql` files that run on their own |
+| `conflicts` | Before applying: rows on the target that differ from what the changes expect (changed on the target, missing, already there) (read-only) |
+| `to-sql` | Write the row changes as plain `INSERT`, `UPDATE` and `DELETE` statements, easy to read and edit |
 | `verify` | Check that the target holds the final state of every row the binlogs changed: missing rows, rows that should be gone, different values (read-only) |
 | `decode` | Show the rows of any SQL file (extract, filter or failed file) as readable statements |
 
@@ -84,13 +93,15 @@ Only what is asked is written:
 | `--keep-all` | Also `all.sql`, every change of the range, to filter again later without the binlogs |
 | `--no-counts` | No row counts (counting reads the binlogs a second time) |
 
-Without `--deletes`, no delete is ever written. Then apply:
+Without `--deletes`, no delete is ever written. Then check for conflicts, apply, and verify:
 
 ```
+pt-binlog-backfill.py conflicts backfill_job/all.sql -- -h target.example.com                 # read-only
 pt-binlog-backfill.py apply backfill_job/deletes -- -h target.example.com                     # dry run
 pt-binlog-backfill.py apply backfill_job/deletes --execute --log-dir logs_deletes -- -h target.example.com
 pt-binlog-backfill.py apply backfill_job/insupd.sql --execute --log-dir logs_insupd -- -h target.example.com
 pt-binlog-backfill.py apply logs_deletes/*/*.failed.sql --execute --idempotent --log-dir logs_rerun -- -h target.example.com
+pt-binlog-backfill.py verify binlogs/mysql-bin.* --start-file mysql-bin.000120 --start-position 4 -- -h target.example.com
 ```
 
 ## Step by step (the same, with separate commands)
@@ -217,6 +228,83 @@ TOTAL                                                        4000      3996     
 - It keeps the expected state of the touched rows in memory: for tens of millions of rows,
   verify a few tables at a time.
 
+## Before applying: `conflicts`
+
+```
+pt-binlog-backfill.py conflicts backfill_job/all.sql -o conflicts.txt -- -h TARGET
+```
+
+For the first change of every row, it checks that the target is in the state that change
+expects: the row to update or delete is there with the values it had before the change (its
+before image), and the row to insert is not there yet. Inputs are replay files or directories
+(in the order given), or binlogs with a range.
+
+```
+TABLE                                                        ROWS        OK   CHANGED   MISSING    EXISTS      SAME
+e2.p                                                          575       572         1         1         1         0
+  CHANGED    e2.p  id=1  (changed on the target; replaying overwrites: name)
+  MISSING    e2.p  id=10  (to update or delete; not on the target: 1032)
+  EXISTS     e2.p  id=102  (to insert; already there, different: name, amount, ts)
+  SAME       e2.ty  id=1  (to insert; already there with the same values)
+```
+
+- `CHANGED` is the one to look at first: the application changed that row on the target, and
+  replaying the source's change overwrites (or deletes) it.
+- Checked in apply order (`conflicts backfill_job/deletes backfill_job/insupd.sql`), rows that
+  were inserted and then deleted on the source show as `MISSING`: those deletes fail until the
+  inserts have run (see below). Checked on `all.sql` (the original order), they don't.
+- With `binlog_row_image=MINIMAL`, the before image holds only the key, so `CHANGED` cannot be
+  seen; `MISSING`, `EXISTS` and `SAME` still can.
+- Exit code: 0 no conflict, 1 conflicts, 3 some tables could not be checked.
+
+## Plain SQL: `to-sql`
+
+```
+pt-binlog-backfill.py to-sql backfill_job/all.sql -o plain.sql -- -h TARGET
+```
+
+```
+BEGIN
+/*!*/;
+INSERT INTO `e2`.`p` (`id`, `name`, `amount`, `ts`) VALUES (101, 'new 101', 101.50, '2026-12-17 06:19:11.761')
+/*!*/;
+UPDATE `e2`.`p` SET `name` = 'n1-u', `amount` = 2.25 WHERE `id` = 1 LIMIT 1
+/*!*/;
+DELETE FROM `e2`.`p` WHERE `id` = 18 LIMIT 1
+/*!*/;
+COMMIT/*!*/;
+```
+
+- The column names come from the server after `--` (read-only). The original transactions are
+  kept. An UPDATE sets only the columns that changed.
+- Text is written as quoted strings when it needs no escapes, otherwise in hex (`_utf8mb4 X'..'`)
+  so that every byte stays exact; ENUM and SET as their member names; TIMESTAMP in UTC (the file
+  sets `time_zone` to UTC).
+- `apply` runs the file like a replay file: errors per table, failed files, `--resume`,
+  throttling. It needs no `REPLICATION_APPLIER`. `mysql < plain.sql` works too.
+- `--where full`: UPDATEs and DELETEs match the key and every other column of the before image,
+  so a row that was changed on the target is left alone (0 rows changed, no error).
+- `--idempotent`: `INSERT ... ON DUPLICATE KEY UPDATE`, so an existing row is overwritten.
+- An UPDATE or DELETE of a row that is not there changes nothing and **gives no error** (a
+  BINLOG block fails with 1032). Run `conflicts` first to see those rows.
+- Tables without a primary key: UPDATEs and DELETEs match every column, with `LIMIT 1`.
+
+## Throttling
+
+```
+pt-binlog-backfill.py apply backfill_job/insupd.sql --execute \
+    --sleep 0.01 --sleep-every 10 \
+    --max-lag 5 --replica replica1:3306 --replica replica2 \
+    --max-threads-running 40 -- -h TARGET
+```
+
+- `--sleep S --sleep-every N`: sleep S seconds after every N transactions.
+- `--max-lag S --replica HOST[:PORT]`: pause while a replica is more than S seconds behind, or its
+  replication is not running. The replicas are read with the target's user and options.
+- `--max-threads-running N`: pause while the target has more than N `Threads_running`.
+- The checks run between transactions, every `--check-interval` seconds (default 1). A pause is
+  reported when it starts and every 30 seconds, and how long it took when it ends.
+
 ## Order, and `--idempotent`
 
 - `--split` files lose the order across tables. A child table can then run before its parent
@@ -254,5 +342,8 @@ was also tested end to end on two local MySQL 9.7 servers: extract by position a
 GTID, locate by GTID and by time, prepare (same files as extract + filter), counts, filter
 (combined, split, mixed, DDL, statement-format DML), apply with error mapping, failed-file
 re-runs, `--idempotent`, the source-server safety stop, foreign keys, `--resume` after Ctrl-C
-and after a killed connection (the target then matched the source), and `verify` on every
-column type with and without differences.
+and after a killed connection (the target then matched the source), `verify` on every
+column type with and without differences, the schema check (an added column, a changed type),
+`conflicts` on a clean and on a changed target, `to-sql` replayed through `apply` with every
+throttle on (a stopped replica paused the run until it ran again), after which the source, the
+target and its replica had the same data.
