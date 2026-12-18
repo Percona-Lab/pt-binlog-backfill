@@ -77,6 +77,23 @@ Reading binlogs needs ``mysqlbinlog`` (8.0 or newer is best). A warning is
 printed when it is older than the server that wrote the binlogs, or is
 MariaDB's.
 
+How it works
+============
+
+Only ``download`` connects to the source (``mysqlbinlog --read-from-remote-server
+--raw``); every other command reads the local binlog files with ``mysqlbinlog``.
+
+.. code-block:: text
+
+   source --download--> binlogs/ --mysqlbinlog--> locate | origins | prepare | extract
+          --> (decode / to-sql: review) --> conflicts --> apply --> target --> verify
+
+Changes are replayed as the original binary row events (``BINLOG '...'``
+statements, as ``mysqlbinlog`` writes them), split per table; no SQL is made up.
+The decoded rows (``mysqlbinlog --base64-output=DECODE-ROWS -v``) are used only to
+analyse (``origins``, ``conflicts``, ``verify``, the counts of ``prepare``) and to
+review (``decode``, ``to-sql``). Only ``apply --execute`` changes data.
+
 Examples
 ========
 

@@ -12,6 +12,77 @@ The range is given with **binlog coordinates** (file and position), with **GTIDs
 tool (`src/go/pt-binlog-backfill`), and is one static binary. It talks to MySQL with the Go
 driver; it needs only `mysqlbinlog` (8.0 or newer is best) to read binlogs.
 
+## How it works
+
+Only `download` connects to the source; every other command reads the local binlog files with
+`mysqlbinlog`. Changes are replayed as the original binary row events (`BINLOG '...'`
+statements, as `mysqlbinlog` writes them), split per table; no SQL is made up. The decoded
+rows (`mysqlbinlog --base64-output=DECODE-ROWS -v`) are used only to analyse and to review.
+
+```
+ SOURCE SERVER                      (read-only access)
+      |
+      | download  (mysqlbinlog --read-from-remote-server --raw)
+      v
+ +--------------------+
+ |  binlogs/          |   binary binlog files, copied as-is
+ |  mysql-bin.0000NN  |
+ +--------------------+
+      |
+      | every command below runs mysqlbinlog on these files
+      v
+ +----------------------------------------------------------------+
+ |  mysqlbinlog                                                   |
+ |   - raw output      -> BINLOG '<base64 row events>'  (replay)  |
+ |   - DECODE-ROWS -v  -> ### readable rows             (analysis)|
+ +----------------------------------------------------------------+
+      |                          |                          |
+      v                          v                          v
+ +-----------+          +-----------------+         +----------------+
+ | locate    |          | origins         |         | prepare        |
+ | time/GTID |          | group trx by    |         | split per table|
+ | -> file:  |          | origin server_id|         |  deletes/      |
+ |    pos    |          | -> direct-write |         |  insupd/       |
+ +-----------+          |    runs + cmds  |         |  expected_rows |
+                        +-----------------+         |  skipped DDL   |
+                                 |                  +----------------+
+                                 v                          |
+                        +-----------------+                 |
+                        | extract         |                 |
+                        | one file, in    |                 |
+                        | original order  |                 |
+                        | (--keep-gtids)  |                 |
+                        +-----------------+                 |
+                                 |                          |
+                                 +------------+-------------+
+                                              |
+                       review (optional): decode / to-sql -> readable SQL
+                                              |
+                                              v
+                        +------------------------------------------+
+                        | conflicts  (read-only)                   |
+                        | compare target rows with expected rows   |
+                        +------------------------------------------+
+                                              |
+                                              v
+                        +------------------------------------------+
+                        | apply  (dry run unless --execute)        |
+                        |  checks: server_id, read_only, columns   |
+                        |  runs BINLOG statements on the target    |
+                        |  failed -> per-table files, --resume     |
+                        |  throttle on lag / Threads_running       |
+                        +------------------------------------------+
+                                              |
+                                              v
+                                       TARGET SERVER
+                                              |
+                                              v
+                        +------------------------------------------+
+                        | verify  (read-only)                      |
+                        | target holds the final state of each row |
+                        +------------------------------------------+
+```
+
 ## Building
 
 ```
