@@ -75,7 +75,9 @@ type options struct {
 	include, exclude, deletes, insupd, separate                                         listFlag
 	split, keepAll, noCounts, keepGTIDs, overwrite, execute, stopOnError, idempotent    bool
 	includeFailed, resume, restart, allTables, types                                    bool
-	show, batchRows, sleepEvery, maxLag, maxThreadsRunning                              int
+	show, batchRows, sleepEvery, maxLag, maxThreadsRunning, localServerID               int
+	ignoreTables                                                                        listFlag
+	details                                                                             bool
 	sleep, checkInterval                                                                float64
 }
 
@@ -122,6 +124,7 @@ Ranges are given with binlog coordinates, GTIDs or UTC times. Only row-based eve
 Commands:
   download    Copy binary logs from a server (read-only)
   locate      Find the file and position of a GTID or a UTC time
+  origins     Find the periods of direct writes (not replicated) in an instance's binlogs
   prepare     Extract and filter in one pass: delete files, an insert/update file, row counts
   extract     Binlog files to one replayable SQL file, for a range
   counts      Rows inserted, updated and deleted per table
@@ -148,9 +151,9 @@ Configuration files: /etc/percona-toolkit/percona-toolkit.conf,
 /etc/percona-toolkit/pt-binlog-backfill.conf, ~/.percona-toolkit.conf, ~/.pt-binlog-backfill.conf
 (one option per line, e.g. "user=percona"; options a command does not have are ignored).
 
-Exit status: 0 done; 1 failures, differences, conflicts, or statement-format changes left out;
-2 error, or a safety check stopped the run; 3 a file did not finish, or some tables could not
-be checked.
+Exit status: 0 done; 1 failures, differences, conflicts, or statement-format changes left out
+(origins: direct writes found); 2 error, or a safety check stopped the run; 3 a file did not
+finish, or some tables could not be checked.
 `
 
 func rangeFlags(fs *flag.FlagSet, o *options) {
@@ -219,6 +222,35 @@ reads; RDS and Aurora work too). The user needs REPLICATION SLAVE and REPLICATIO
 			fs.StringVar(&o.datetime, "datetime", "", "")
 		},
 		run: runLocate,
+	},
+	{
+		name: "origins", summary: "Find the periods of direct writes (not replicated) in an instance's binlogs",
+		usage: `Usage: pt-binlog-backfill origins FILES [RANGE] [OPTIONS]
+
+Reads an instance's binlogs and groups the transactions into runs by the server_id where each
+was first written. A replica that logs what it replicates (log_replica_updates=ON) keeps the
+primary's server_id on those events; changes written directly on the instance get its own
+server_id. A run of its own server_id (marked *) is a period of direct writes: for example from
+the position where a replica was promoted and took writes, to where it was demoted. For each
+such run it gives the positions, times, tables and a prepare command to replay it elsewhere.
+It only reads files.
+
+  --local-server-id N       The instance's server_id (default: from the binlog files, the
+                            server_id that wrote them)
+  --ignore-tables TABLES    Transactions that change only these tables are left out, such as
+                            percona.heartbeat,mysql.rds_heartbeat2 (file or comma list of
+                            db.table or db.*, repeatable)
+  --details                 Also list the tables of the replicated runs
+
+Exit status: 0 no direct writes found; 1 direct writes found; 2 error.
+` + rangeHelp,
+		flags: func(fs *flag.FlagSet, o *options) {
+			rangeFlags(fs, o)
+			fs.IntVar(&o.localServerID, "local-server-id", 0, "")
+			fs.Var(&o.ignoreTables, "ignore-tables", "")
+			fs.BoolVar(&o.details, "details", false, "")
+		},
+		run: runOrigins,
 	},
 	{
 		name: "prepare", summary: "Extract and filter in one pass",
@@ -785,6 +817,28 @@ func runLocate(ctx context.Context, c *cli, args []string) (int, error) {
 		return exitError, err
 	}
 	if !found {
+		return exitDiffers, nil
+	}
+	return exitOK, nil
+}
+
+func runOrigins(ctx context.Context, c *cli, args []string) (int, error) {
+	if err := needFiles(args, "binary log files"); err != nil {
+		return exitError, err
+	}
+	if c.o.localServerID < 0 || int64(c.o.localServerID) > 4294967295 {
+		return exitError, fmt.Errorf("invalid --local-server-id %d", c.o.localServerID)
+	}
+	ignore, err := backfill.ReadTableList(c.o.ignoreTables)
+	if err != nil {
+		return exitError, err
+	}
+	direct, err := backfill.Origins(ctx, c.env(), backfill.OriginsOptions{Range: c.rangeOf(args),
+		LocalServerID: uint32(c.o.localServerID), Ignore: ignore, Details: c.o.details})
+	if err != nil {
+		return exitError, err
+	}
+	if direct > 0 {
 		return exitDiffers, nil
 	}
 	return exitOK, nil

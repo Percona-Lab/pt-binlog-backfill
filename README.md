@@ -30,7 +30,7 @@ kept in `python/` until the Go version has been used in the field.
 - Before applying, it checks the target (read-only): it stops if the target is read-only, or if
   its `server_id` is the one that wrote the binlogs (that is, the target looks like the source).
   It warns when the user lacks `REPLICATION_APPLIER` (error 1227 otherwise).
-- `download`, `locate`, `extract`, `counts`, `filter` and `decode` only read binlogs and files.
+- `download`, `locate`, `origins`, `extract`, `counts`, `filter` and `decode` only read binlogs and files.
   `verify` and `conflicts` run only SELECTs, in a `READ ONLY` session. `to-sql` only reads
   `information_schema` (for the column names).
 - Before applying, `apply` compares the column count and types of every table in the file (from
@@ -55,6 +55,7 @@ kept in `python/` until the Go version has been used in the field.
 |---|---|
 | `download` | Copy binlogs from a server (`mysqlbinlog --read-from-remote-server --raw`), for example from RDS |
 | `locate` | Find the file and position of a GTID, or of the first transaction at or after a UTC time |
+| `origins` | Find the periods when an instance took direct writes (not replicated): where a replica was promoted and demoted (read-only) |
 | `prepare` | **The simple way.** Reads the binlogs once and writes everything: delete and insert/update files per table, row counts, a summary |
 | `extract` | Binlogs to one replayable SQL file for a range; `--skip-gtids` by default, so the target gives new GTIDs |
 | `counts` | Inserted, updated and deleted **rows** per table, in binlogs or in any SQL file |
@@ -79,6 +80,69 @@ pt-binlog-backfill apply deletes/ --execute --target F=/root/target.cnf
 Options can also come from `/etc/percona-toolkit/percona-toolkit.conf`,
 `/etc/percona-toolkit/pt-binlog-backfill.conf`, `~/.percona-toolkit.conf`,
 `~/.pt-binlog-backfill.conf`, or `--config FILE` (first on the command line).
+
+## Direct writes on a replica: `origins`
+
+Every binlog event keeps the `server_id` of the server where the change was first written. A
+replica that logs what it replicates (`log_replica_updates=ON`) keeps the primary's `server_id`
+on those events, while a change written on the replica itself gets the replica's own `server_id`.
+`origins` groups the transactions of an instance's binlogs into runs by that `server_id`. A run of
+the instance's own `server_id` (marked `*`) is a period of direct writes: for example from the
+position where a replica was promoted and took writes, to where it was demoted.
+
+```
+pt-binlog-backfill origins binlogs/mysql-bin.* --ignore-tables percona.heartbeat
+```
+
+```
+binlogs:   mysql-bin.000001 .. mysql-bin.000003 (3 files)
+this instance's server_id: 2 (from the binlog files)
+
+RUN  SERVER_ID   UUID      FIRST (file:pos)           END (file:pos)             FIRST (UTC)          LAST (UTC)                 TRX
+1    1           61c671ba  mysql-bin.000001:158       mysql-bin.000002:3078      2026-12-18 03:09:23  2026-12-18 03:09:26         59
+2    2 *         633fa3fe  mysql-bin.000002:3078      mysql-bin.000002:9504      2026-12-18 03:09:29  2026-12-18 03:09:29         23
+3    1           61c671ba  mysql-bin.000003:238       mysql-bin.000003:5948      2026-12-18 03:09:29  2026-12-18 03:09:32         20
+4    2 *         61c671ba  mysql-bin.000003:5948      mysql-bin.000003:6168      2026-12-18 03:09:34  2026-12-18 03:09:34          1
+5    1           61c671ba  mysql-bin.000003:6168      mysql-bin.000003:8186      2026-12-18 03:09:34  2026-12-18 03:09:55          7
+
+* = this instance's own server_id: changes written directly on it, not replicated
+
+run 2: DIRECT WRITES, server_id 2, 23 transactions, 2026-12-18 03:09:29 .. 2026-12-18 03:09:29 UTC
+  gtid uuid: 633fa3fe-fa90-11f1-a431-0d4d5be36241
+  TABLE (rows)                                               INSERT    UPDATE    DELETE
+  app.orders                                                     10         3         0
+  app.pay                                                        10         0         1
+  DDL: 1
+    ALTER TABLE app.orders ADD COLUMN note VARCHAR(10)
+  to replay these changes elsewhere:
+    pt-binlog-backfill prepare FILES --start-file mysql-bin.000002 --start-position 3078 --stop-file mysql-bin.000002 --stop-position 9504 -o DIR --deletes all --insupd all
+
+run 4: DIRECT WRITES, server_id 2, 1 transactions, 2026-12-18 03:09:34 .. 2026-12-18 03:09:34 UTC
+  gtid uuid: 61c671ba-fa90-11f1-9c74-b2e46033e1ce
+  empty transactions: 1 (no change: a GTID committed empty, for example to skip a replication error)
+
+note: left out (only --ignore-tables changed): server_id 2: 2 transactions
+```
+
+Here the replica (server_id 2) was promoted at `mysql-bin.000002:3078` and demoted where run 3
+starts. Run 4 is an empty transaction with the primary's GTID, committed on the replica (as done
+to skip a replication error).
+
+- The instance's `server_id` is the one that wrote the binlog files (their format description
+  event), or `--local-server-id N`.
+- Each run gives its first position (the start of its first transaction) and its end (the end of
+  its last one), the times in UTC, the transaction count, and for direct writes the rows per table,
+  the DDL, and a `prepare` command that replays exactly that run on another server. `--details`
+  lists the tables of the replicated runs too.
+- `--ignore-tables` leaves out transactions that change only these tables, such as
+  `percona.heartbeat` or `mysql.rds_heartbeat2`: heartbeat writers on the instance would
+  otherwise show up as short periods of direct writes.
+- The range options (`--start-file`, `--start-datetime`, ...) limit what is read.
+- With `log_replica_updates=OFF`, replicated changes are not in the replica's binlogs: every
+  transaction is the instance's own, and the replicated periods cannot be seen (it says so).
+  Changes written with `SQL_LOG_BIN=0` are in no binlog. The origin is the server where a change
+  was first written, which may not be the direct source in a chain of replicas.
+- Exit code: 0 no direct writes, 1 direct writes found.
 
 ## The simple way: `prepare`
 
@@ -373,6 +437,9 @@ replay files as the Python version, byte for byte. Both were tested end to end o
 - the safety stops: the source server, a read-only target, and the schema check (an added
   column, a changed type)
 - `--resume` after Ctrl-C and after a killed connection
+- `origins` on a replica that was promoted (stopped replicating and took direct writes, DDL, a
+  heartbeat write) and demoted, with an empty GTID committed on it; its `prepare` line gave the
+  same row counts. `testdata/origins/` holds two of that replica's binlogs.
 - `verify` on every column type, with and without differences, and `conflicts` on a clean and
   on a changed target
 - `to-sql` replayed through `apply` with the throttle on

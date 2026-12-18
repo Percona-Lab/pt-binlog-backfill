@@ -31,6 +31,10 @@ Commands:
   Find the file and position of a GTID, or of the first transaction at or
   after a UTC time.
 
+``origins``
+  Find the periods when an instance took direct writes (not replicated), such
+  as where a replica was promoted and demoted. Read-only.
+
 ``prepare``
   Read the binlogs once and write the replay files: delete files, an
   insert/update file in original order, the row counts per table, a summary.
@@ -125,6 +129,31 @@ Plain SQL instead of ``BINLOG`` statements, throttled:
    pt-binlog-backfill to-sql job/all.sql --target $T -o plain.sql
    pt-binlog-backfill apply plain.sql --execute --target $T \
        --max-lag 5 --replica replica1:3306 --max-threads-running 40
+
+Direct writes on a replica:
+
+.. code-block:: bash
+
+   pt-binlog-backfill origins binlogs/mysql-bin.* --ignore-tables percona.heartbeat
+
+.. code-block:: text
+
+   RUN  SERVER_ID   UUID      FIRST (file:pos)        END (file:pos)          ...  TRX
+   1    1           61c671ba  mysql-bin.000001:158    mysql-bin.000002:3078   ...   59
+   2    2 *         633fa3fe  mysql-bin.000002:3078   mysql-bin.000002:9504   ...   23
+   3    1           61c671ba  mysql-bin.000003:238    mysql-bin.000003:5948   ...   20
+
+Every binlog event keeps the ``server_id`` of the server where the change was
+first written. A replica with ``log_replica_updates=ON`` keeps the primary's
+``server_id`` on what it replicates; changes written on it directly get its
+own ``server_id`` (the one that wrote the binlog files, or
+``--local-server-id``). A run of its own ``server_id`` (``*``) is a period of
+direct writes; here the replica was promoted at ``mysql-bin.000002:3078`` and
+demoted where run 3 starts. For each such run, ``origins`` lists the rows per
+table, the DDL, and a ``prepare`` command that replays exactly that run.
+``--ignore-tables`` leaves out transactions that change only heartbeat-like
+tables. With ``log_replica_updates=OFF`` the replicated periods cannot be
+seen, and changes written with ``SQL_LOG_BIN=0`` are in no binlog.
 
 Sample output
 =============
@@ -237,7 +266,7 @@ Options
 =======
 
 Range (``prepare``, ``extract``, ``counts``, ``verify``, ``conflicts``,
-``to-sql``):
+``to-sql``, ``origins``):
 
 ``FILES``
   Binary logs (sorted by number), or SQL files and directories of them.
@@ -299,6 +328,11 @@ Connection (defaults for every DSN):
 ``--connect-timeout``
   Seconds (default 5).
 
+``origins``: ``--local-server-id N`` (the instance's ``server_id``; default:
+from the binlog files), ``--ignore-tables TABLES`` (leave out transactions
+that change only these tables), ``--details`` (list the tables of the
+replicated runs too).
+
 General:
 
 ``--mysqlbinlog PATH``
@@ -313,7 +347,8 @@ Exit status
 ``0``
   Done.
 ``1``
-  Failures, differences, conflicts, or statement-format changes left out.
+  Failures, differences, conflicts, or statement-format changes left out;
+  for ``origins``, direct writes found.
 ``2``
   An error, or a safety check stopped the run.
 ``3``
