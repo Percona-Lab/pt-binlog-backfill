@@ -61,18 +61,54 @@ func (t *OriginTxn) Empty() bool {
 
 // OriginRun is a run of consecutive transactions from one origin server_id.
 type OriginRun struct {
-	ServerID          uint32
-	Local             bool
-	UUIDs             []string
-	FirstFile         string
-	FirstPos          int64
-	LastFile          string
-	LastEnd           int64
-	First, Last       time.Time
-	Trx, Empty        int
-	Rows, Statements  map[string]*[3]int
-	DDL               []string
-	DDLCount, Ignored int
+	ServerID         uint32
+	Local            bool
+	UUIDs            []string
+	FirstFile        string
+	FirstPos         int64
+	LastFile         string
+	LastEnd          int64
+	First, Last      time.Time
+	Trx, Empty       int
+	Rows, Statements map[string]*[3]int
+	DDL              []string
+	DDLCount         int
+	GTIDs            map[string][]int64 // uuid -> transaction numbers
+	Anonymous        int                // transactions without a GTID
+	IgnoredInside    int                // transactions left out by --ignore-tables, but inside the run's range
+}
+
+// GTIDSet gives the run's GTIDs as a GTID set (uuid:1-4:7,uuid2:9).
+func (r *OriginRun) GTIDSet() string {
+	var parts []string
+	for _, uuid := range r.UUIDs {
+		nums := append([]int64{}, r.GTIDs[uuid]...)
+		sort.Slice(nums, func(i, j int) bool { return nums[i] < nums[j] })
+		text := uuid
+		for i := 0; i < len(nums); {
+			j := i
+			for j+1 < len(nums) && nums[j+1] <= nums[j]+1 {
+				j++
+			}
+			if nums[j] == nums[i] {
+				text += fmt.Sprintf(":%d", nums[i])
+			} else {
+				text += fmt.Sprintf(":%d-%d", nums[i], nums[j])
+			}
+			i = j + 1
+		}
+		parts = append(parts, text)
+	}
+	return strings.Join(parts, ",")
+}
+
+// StatementCount gives the number of statement-format INSERT, UPDATE and DELETE statements of the run.
+func (r *OriginRun) StatementCount() int {
+	n := 0
+	for _, c := range r.Statements {
+		n += c[0] + c[1] + c[2]
+	}
+	return n
 }
 
 func addCounts(to map[string]*[3]int, from map[string]*[3]int) {
@@ -266,7 +302,8 @@ func (s *originScanner) statement(lines []string) {
 type OriginsResult struct {
 	Runs     []*OriginRun
 	LocalIDs []uint32
-	Files    []string
+	Files    []string // base names
+	Paths    []string
 	Ignored  map[uint32]int
 	Total    map[uint32]int
 }
@@ -286,7 +323,7 @@ func ScanOrigins(ctx context.Context, env Env, o OriginsOptions) (*OriginsResult
 	}
 	ignore := newPatternMatcher(o.Ignore)
 	res := &OriginsResult{Ignored: map[uint32]int{}, Total: map[uint32]int{}}
-	var txns []*OriginTxn
+	var txns, ignored []*OriginTxn
 	sc := &originScanner{localIDs: map[uint32]bool{}}
 	sc.emit = func(t *OriginTxn) {
 		res.Total[t.ServerID]++
@@ -301,6 +338,7 @@ func ScanOrigins(ctx context.Context, env Env, o OriginsOptions) (*OriginsResult
 			}
 			if all {
 				res.Ignored[t.ServerID]++
+				ignored = append(ignored, t)
 				return
 			}
 		}
@@ -324,6 +362,7 @@ func ScanOrigins(ctx context.Context, env Env, o OriginsOptions) (*OriginsResult
 		}
 		name := filepath.Base(f)
 		res.Files = append(res.Files, name)
+		res.Paths = append(res.Paths, f)
 		sc.startFile(name)
 		args := append(append([]string{"--base64-output=DECODE-ROWS", "-v"}, opts...), f)
 		if err := streamCommand(ctx, path, args, utcEnv(), func(line string) error {
@@ -347,7 +386,7 @@ func ScanOrigins(ctx context.Context, env Env, o OriginsOptions) (*OriginsResult
 	for _, t := range txns {
 		if run == nil || run.ServerID != t.ServerID {
 			run = &OriginRun{ServerID: t.ServerID, Local: local[t.ServerID], FirstFile: t.File, FirstPos: t.Pos,
-				First: t.First, Rows: map[string]*[3]int{}, Statements: map[string]*[3]int{}}
+				First: t.First, Rows: map[string]*[3]int{}, Statements: map[string]*[3]int{}, GTIDs: map[string][]int64{}}
 			res.Runs = append(res.Runs, run)
 		}
 		run.LastFile, run.LastEnd, run.Last = t.File, t.End, t.Last
@@ -356,10 +395,16 @@ func ScanOrigins(ctx context.Context, env Env, o OriginsOptions) (*OriginsResult
 			run.Empty++
 		}
 		if t.GTID != "" {
-			uuid := strings.ToLower(t.GTID[:strings.LastIndex(t.GTID, ":")])
+			i := strings.LastIndex(t.GTID, ":")
+			uuid := strings.ToLower(t.GTID[:i])
 			if !contains(run.UUIDs, uuid) {
 				run.UUIDs = append(run.UUIDs, uuid)
 			}
+			if n, err := strconv.ParseInt(t.GTID[i+1:], 10, 64); err == nil {
+				run.GTIDs[uuid] = append(run.GTIDs[uuid], n)
+			}
+		} else {
+			run.Anonymous++
 		}
 		addCounts(run.Rows, t.Rows)
 		addCounts(run.Statements, t.Statements)
@@ -370,7 +415,82 @@ func ScanOrigins(ctx context.Context, env Env, o OriginsOptions) (*OriginsResult
 			}
 		}
 	}
+	// transactions left out by --ignore-tables that are inside a run's range are still in what the range replays
+	order := map[string]int{}
+	for i, f := range res.Files {
+		order[f] = i
+	}
+	before := func(f1 string, p1 int64, f2 string, p2 int64) bool {
+		return order[f1] < order[f2] || (order[f1] == order[f2] && p1 < p2)
+	}
+	for _, t := range ignored {
+		for _, r := range res.Runs {
+			if !before(t.File, t.Pos, r.FirstFile, r.FirstPos) && before(t.File, t.Pos, r.LastFile, r.LastEnd) {
+				r.IgnoredInside++
+			}
+		}
+	}
 	return res, nil
+}
+
+// filesPattern gives a shell pattern for the binlog files when they share a directory and a base name, else FILES.
+func filesPattern(files []string) string {
+	if len(files) == 0 {
+		return "FILES"
+	}
+	dir := filepath.Dir(files[0])
+	base := reNumberSuffix.ReplaceAllString(filepath.Base(files[0]), "")
+	for _, f := range files {
+		if filepath.Dir(f) != dir || reNumberSuffix.ReplaceAllString(filepath.Base(f), "") != base {
+			return "FILES"
+		}
+	}
+	return filepath.Join(dir, base) + ".*"
+}
+
+// replayHint prints how to replay a run of direct writes on the other servers, chosen from its transactions.
+func replayHint(env Env, n int, r *OriginRun, pattern string) {
+	rng := fmt.Sprintf("--start-file %s --start-position %d --stop-file %s --stop-position %d",
+		r.FirstFile, r.FirstPos, r.LastFile, r.LastEnd)
+	file := fmt.Sprintf("run%d.sql", n)
+	env.printf("  to replay these changes on the other servers (one file, in the original order):\n")
+	if r.Anonymous == 0 {
+		set := r.GTIDSet()
+		env.printf("    pt-binlog-backfill extract %s %s --keep-gtids -o %s\n", pattern, rng, file)
+		env.printf("    pt-binlog-backfill apply %s --target <this instance's source>   (dry run, then add --execute)\n",
+			file)
+		env.printf("    The file keeps the GTIDs %s.\n", set)
+		env.printf("    The source logs the changes with them, so its replicas (this one too) skip what they already\n")
+		env.printf("    have, and these errant GTIDs are gone. First check what the source lacks:\n")
+		env.printf("      SELECT GTID_SUBTRACT('%s', @@gtid_executed);\n", set)
+		env.printf("    All of them: apply as above. None or only some: the source would skip those it has without\n")
+		env.printf("    an error (for example GTIDs filled with empty transactions). Then extract with\n")
+		env.printf("    --target-binlog off instead of --keep-gtids, and apply the file on each server that lacks\n")
+		env.printf("    the changes, this one excepted.\n")
+	} else {
+		env.printf("    pt-binlog-backfill extract %s %s --target-binlog off -o %s\n", pattern, rng, file)
+		env.printf("    pt-binlog-backfill apply %s --target <each server that lacks the changes>   (dry run, then add --execute)\n",
+			file)
+		what := "These transactions have no GTIDs"
+		if r.Anonymous < r.Trx {
+			what = fmt.Sprintf("%d of these %d transactions have no GTID", r.Anonymous, r.Trx)
+		}
+		env.printf("    %s, so replicas cannot tell that they already have them. The file turns\n", what)
+		env.printf("    the binary log off: apply it on each server that lacks the changes, this one excepted. With\n")
+		env.printf("    binary logging on, the changes would replicate back here and fail.\n")
+	}
+	if r.DDLCount > 0 {
+		env.printf("    note: the file runs the %d DDL statement(s) above too: remove them from it if the other\n", r.DDLCount)
+		env.printf("    servers must not get them.\n")
+	}
+	if c := r.StatementCount(); c > 0 {
+		env.printf("    note: %d change(s) were logged as statements: they run as statements, and may change other\n", c)
+		env.printf("    rows on another server than they did here.\n")
+	}
+	if r.IgnoredInside > 0 {
+		env.printf("    note: the range also holds %d transaction(s) left out by --ignore-tables: the file has them too.\n",
+			r.IgnoredInside)
+	}
 }
 
 func short(uuid string) string {
@@ -390,6 +510,7 @@ func Origins(ctx context.Context, env Env, o OriginsOptions) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	pattern := filesPattern(res.Paths)
 	ids := make([]string, len(res.LocalIDs))
 	for i, id := range res.LocalIDs {
 		ids[i] = strconv.FormatUint(uint64(id), 10)
@@ -478,9 +599,7 @@ func Origins(ctx context.Context, env Env, o OriginsOptions) (int, error) {
 			}
 		}
 		if r.Local && r.Empty < r.Trx {
-			env.printf("  to replay these changes elsewhere:\n    pt-binlog-backfill prepare FILES --start-file %s "+
-				"--start-position %d --stop-file %s --stop-position %d -o DIR --deletes all --insupd all\n",
-				r.FirstFile, r.FirstPos, r.LastFile, r.LastEnd)
+			replayHint(env, i+1, r, pattern)
 		}
 	}
 

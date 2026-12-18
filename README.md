@@ -114,8 +114,19 @@ run 2: DIRECT WRITES, server_id 2, 23 transactions, 2026-12-18 03:09:29 .. 2026-
   app.pay                                                        10         0         1
   DDL: 1
     ALTER TABLE app.orders ADD COLUMN note VARCHAR(10)
-  to replay these changes elsewhere:
-    pt-binlog-backfill prepare FILES --start-file mysql-bin.000002 --start-position 3078 --stop-file mysql-bin.000002 --stop-position 9504 -o DIR --deletes all --insupd all
+  to replay these changes on the other servers (one file, in the original order):
+    pt-binlog-backfill extract bl/mysql-bin.* --start-file mysql-bin.000002 --start-position 3078 --stop-file mysql-bin.000002 --stop-position 9504 --keep-gtids -o run2.sql
+    pt-binlog-backfill apply run2.sql --target <this instance's source>   (dry run, then add --execute)
+    The file keeps the GTIDs 633fa3fe-fa90-11f1-a431-0d4d5be36241:2-24.
+    The source logs the changes with them, so its replicas (this one too) skip what they already
+    have, and these errant GTIDs are gone. First check what the source lacks:
+      SELECT GTID_SUBTRACT('633fa3fe-fa90-11f1-a431-0d4d5be36241:2-24', @@gtid_executed);
+    All of them: apply as above. None or only some: the source would skip those it has without
+    an error (for example GTIDs filled with empty transactions). Then extract with
+    --target-binlog off instead of --keep-gtids, and apply the file on each server that lacks
+    the changes, this one excepted.
+    note: the file runs the 1 DDL statement(s) above too: remove them from it if the other
+    servers must not get them.
 
 run 4: DIRECT WRITES, server_id 2, 1 transactions, 2026-12-18 03:09:34 .. 2026-12-18 03:09:34 UTC
   gtid uuid: 61c671ba-fa90-11f1-9c74-b2e46033e1ce
@@ -132,8 +143,24 @@ to skip a replication error).
   event), or `--local-server-id N`.
 - Each run gives its first position (the start of its first transaction) and its end (the end of
   its last one), the times in UTC, the transaction count, and for direct writes the rows per table,
-  the DDL, and a `prepare` command that replays exactly that run on another server. `--details`
-  lists the tables of the replicated runs too.
+  the DDL, and how to replay that run on the other servers. `--details` lists the tables of the
+  replicated runs too.
+- **Replaying a run of direct writes** needs one file in the original order (`extract`, not the
+  per-table files of `prepare`: a row inserted and then deleted must stay deleted). The command
+  it gives depends on the run's transactions:
+  - **With GTIDs:** `extract --keep-gtids`, applied on the instance's source. The source logs the
+    changes with their original GTIDs, so its replicas skip what they already have (the instance
+    itself too), the others get the changes, and the errant GTIDs are gone. Check first with
+    `GTID_SUBTRACT` that the source lacks them: a GTID it already has (for example filled with
+    an empty transaction) makes it skip that transaction **without an error**. In that case, use
+    the next way.
+  - **Without GTIDs** (or GTIDs already on the source): `extract --target-binlog off`, applied on
+    each server that lacks the changes, the instance excepted. With binary logging on, the changes
+    would replicate back to the instance and fail there.
+  - It warns when the file would also run DDL or statement-format changes, or holds transactions
+    left out by `--ignore-tables`.
+  Both ways were tested on a primary with two replicas: the same rows on all three, replication
+  still running, and `verify` clean.
 - `--ignore-tables` leaves out transactions that change only these tables, such as
   `percona.heartbeat` or `mysql.rds_heartbeat2`: heartbeat writers on the instance would
   otherwise show up as short periods of direct writes.

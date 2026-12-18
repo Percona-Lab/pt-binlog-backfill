@@ -25,6 +25,8 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -229,7 +231,11 @@ func TestOriginsReport(t *testing.T) {
 	for _, want := range []string{
 		"this instance's server_id: 2 (from the binlog files)",
 		"run 2: DIRECT WRITES, server_id 2, 24 transactions",
-		"--start-file mysql-bin.000002 --start-position 3078 --stop-file mysql-bin.000002 --stop-position 9819",
+		"pt-binlog-backfill extract testdata/origins/mysql-bin.* --start-file mysql-bin.000002 --start-position 3078 " +
+			"--stop-file mysql-bin.000002 --stop-position 9819 --keep-gtids -o run2.sql",
+		"pt-binlog-backfill apply run2.sql --target <this instance's source>",
+		"SELECT GTID_SUBTRACT('633fa3fe-fa90-11f1-a431-0d4d5be36241:2-25', @@gtid_executed);",
+		"the file runs the 1 DDL statement(s) above too",
 		"empty transactions: 1",
 	} {
 		if !strings.Contains(text, want) {
@@ -238,5 +244,94 @@ func TestOriginsReport(t *testing.T) {
 	}
 	if strings.Contains(text, "--start-position 5948") {
 		t.Errorf("a replay line for a run of empty transactions:\n%s", text)
+	}
+}
+
+func TestOriginRunGTIDSet(t *testing.T) {
+	r := &OriginRun{UUIDs: []string{"aaa", "bbb"}, GTIDs: map[string][]int64{"aaa": {4, 1, 2, 3, 7, 9, 10}, "bbb": {5}}}
+	if got := r.GTIDSet(); got != "aaa:1-4:7:9-10,bbb:5" {
+		t.Errorf("GTIDSet %q", got)
+	}
+}
+
+func TestReplayHint(t *testing.T) {
+	hint := func(r *OriginRun) string {
+		var out bytes.Buffer
+		replayHint(Env{Out: &out, Err: io.Discard}, 3, r, "binlogs/mysql-bin.*")
+		return out.String()
+	}
+	base := func() *OriginRun {
+		return &OriginRun{FirstFile: "mysql-bin.000018", FirstPos: 3770, LastFile: "mysql-bin.000018", LastEnd: 5062,
+			Trx: 4, UUIDs: []string{"e2bc"}, GTIDs: map[string][]int64{"e2bc": {1, 2, 3, 4}},
+			Rows: map[string]*[3]int{}, Statements: map[string]*[3]int{}}
+	}
+	rng := "--start-file mysql-bin.000018 --start-position 3770 --stop-file mysql-bin.000018 --stop-position 5062"
+
+	// GTIDs: keep them, apply on the source
+	text := hint(base())
+	for _, want := range []string{"extract binlogs/mysql-bin.* " + rng + " --keep-gtids -o run3.sql",
+		"apply run3.sql --target <this instance's source>", "GTID_SUBTRACT('e2bc:1-4', @@gtid_executed)"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("GTID hint lacks %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "note:") {
+		t.Errorf("notes without DDL or statements:\n%s", text)
+	}
+
+	// no GTIDs: binary log off, apply on each server
+	r := base()
+	r.UUIDs, r.GTIDs, r.Anonymous = nil, map[string][]int64{}, 4
+	text = hint(r)
+	for _, want := range []string{"extract binlogs/mysql-bin.* " + rng + " --target-binlog off -o run3.sql",
+		"apply run3.sql --target <each server that lacks the changes>", "These transactions have no GTIDs"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("anonymous hint lacks %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "--keep-gtids") {
+		t.Errorf("--keep-gtids without GTIDs:\n%s", text)
+	}
+
+	// DDL, statement-format changes, ignored transactions inside the range
+	r = base()
+	r.DDLCount, r.IgnoredInside = 2, 1
+	r.Statements["app.t"] = &[3]int{1, 0, 2}
+	text = hint(r)
+	for _, want := range []string{"runs the 2 DDL statement(s)", "3 change(s) were logged as statements",
+		"1 transaction(s) left out by --ignore-tables"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("hint lacks %q:\n%s", want, text)
+		}
+	}
+}
+
+func TestFilesPattern(t *testing.T) {
+	if got := filesPattern([]string{"b/mysql-bin.000012", "b/mysql-bin.000013"}); got != "b/mysql-bin.*" {
+		t.Errorf("pattern %q", got)
+	}
+	if got := filesPattern([]string{"b/mysql-bin.000012", "c/mysql-bin.000013"}); got != "FILES" {
+		t.Errorf("pattern %q", got)
+	}
+}
+
+func TestPrepareAllSQLTargetBinlogOff(t *testing.T) {
+	needMysqlbinlog(t)
+	for _, tb := range []string{"on", "off"} {
+		out := filepath.Join(t.TempDir(), "job")
+		_, err := Prepare(context.Background(), Env{Out: io.Discard, Err: io.Discard}, PrepareOptions{
+			Range: &Range{Files: []string{binlog}}, Output: out, KeepAll: true, TargetBinlog: tb, NoCounts: false})
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(filepath.Join(out, "all.sql"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := string(data)
+		off := strings.HasPrefix(text, SQLLogBinOff+"\n") && strings.Contains(text, SQLLogBinRestore)
+		if off != (tb == "off") {
+			t.Errorf("--target-binlog %s: SQL_LOG_BIN=0 in all.sql is %v", tb, off)
+		}
 	}
 }

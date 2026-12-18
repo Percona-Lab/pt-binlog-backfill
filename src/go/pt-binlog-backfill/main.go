@@ -232,7 +232,8 @@ was first written. A replica that logs what it replicates (log_replica_updates=O
 primary's server_id on those events; changes written directly on the instance get its own
 server_id. A run of its own server_id (marked *) is a period of direct writes: for example from
 the position where a replica was promoted and took writes, to where it was demoted. For each
-such run it gives the positions, times, tables and a prepare command to replay it elsewhere.
+such run it gives the positions, times, tables, and how to replay it on the other servers
+(with its GTIDs on the source, or with the binary log off on each server).
 It only reads files.
 
   --local-server-id N       The instance's server_id (default: from the binlog files, the

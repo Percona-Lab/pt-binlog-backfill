@@ -150,7 +150,13 @@ own ``server_id`` (the one that wrote the binlog files, or
 ``--local-server-id``). A run of its own ``server_id`` (``*``) is a period of
 direct writes; here the replica was promoted at ``mysql-bin.000002:3078`` and
 demoted where run 3 starts. For each such run, ``origins`` lists the rows per
-table, the DDL, and a ``prepare`` command that replays exactly that run.
+table, the DDL, and how to replay that run on the other servers: one file in
+the original order. With GTIDs, ``extract --keep-gtids`` applied on the
+instance's source: its replicas skip what they already have, and the errant
+GTIDs are gone (check first with ``GTID_SUBTRACT`` that the source lacks them:
+a GTID it has makes it skip that transaction without an error). Without GTIDs,
+or when the source already has them, ``extract --target-binlog off`` applied
+on each server that lacks the changes.
 ``--ignore-tables`` leaves out transactions that change only heartbeat-like
 tables. With ``log_replica_updates=OFF`` the replicated periods cannot be
 seen, and changes written with ``SQL_LOG_BIN=0`` are in no binlog.

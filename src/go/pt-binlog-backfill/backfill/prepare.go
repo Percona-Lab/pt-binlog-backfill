@@ -217,6 +217,11 @@ func Prepare(ctx context.Context, env Env, o PrepareOptions) (int, error) {
 	waitErr := cmd.Wait()
 	if all != nil {
 		all.Close()
+		if engineErr == nil && waitErr == nil && o.TargetBinlog == "off" {
+			if err := fixSQLLogBin(all.Name(), o.TargetBinlog); err != nil {
+				return 0, err
+			}
+		}
 	}
 	if engineErr != nil {
 		return 0, engineErr
@@ -243,6 +248,10 @@ func Prepare(ctx context.Context, env Env, o PrepareOptions) (int, error) {
 		report = append(report, "inserts and updates: not requested (no --insupd): none written")
 	}
 	report = append(report, stats.Warnings(skippedPath)...)
+	if o.KeepAll {
+		report = append(report, "all.sql: every statement of the range in the original order, DDL and "+
+			"statement-based statements included (they run when it is applied)")
+	}
 	for _, j := range jobs {
 		report = append(report, "")
 		report = append(report, j.Report("== "+j.Name)...)
