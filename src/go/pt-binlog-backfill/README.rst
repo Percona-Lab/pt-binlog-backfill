@@ -419,4 +419,4 @@ along with this program; if not, see <https://www.gnu.org/licenses/>.
 VERSION
 =======
 
-:program:`pt-binlog-backfill` 0.3.0
+:program:`pt-binlog-backfill` 0.4.0

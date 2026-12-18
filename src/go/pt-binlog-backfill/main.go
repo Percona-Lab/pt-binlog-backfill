@@ -37,7 +37,7 @@ const toolName = "pt-binlog-backfill"
 
 // Set with -ldflags "-X main.Version=... -X main.Commit=... -X main.Build=...", as for the other toolkit tools.
 var (
-	Version = "0.3.0"
+	Version = "0.4.0"
 	Commit  = "unknown"
 	Build   = "unknown"
 )
